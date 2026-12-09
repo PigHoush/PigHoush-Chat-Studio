@@ -684,7 +684,7 @@ function sizeCardHtml(j){
     +longs.map(v=>'<button class="chip'+(v===long0?' on':'')+'" data-l="'+v+'" onclick="sizePick(this)">'+v+'</button>').join('')
     +'<span class="sc-out">实际尺寸 <b>'+w0+' × '+h0+'</b></span></div>'
     +'<div class="sc-foot"><button class="sc-go" onclick="sizeGo(this)">生成</button>'
-    +'<span class="hint">'+(j.wait||45)+' 秒不选就按 '+d.width+'×'+d.height+' 走</span></div>'
+    +'<span class="hint">'+(j.wait||45)+' 秒不选就按 '+(j.exec||d).width+'×'+(j.exec||d).height+' 走</span></div>'
     +'</div>';
 }
 window.sizePick=function(el){
