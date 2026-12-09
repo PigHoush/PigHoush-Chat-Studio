@@ -376,7 +376,8 @@ def _startup() -> None:
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
     html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-    return HTMLResponse(content=html)
+    # 前端是单文件、没有 ?v= 拆缓存，改完 HTML 得让浏览器立刻拿到新版
+    return HTMLResponse(content=html, headers={"Cache-Control": "no-store, must-revalidate"})
 
 
 @app.get("/api/health")
@@ -1495,6 +1496,70 @@ def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
     return {}, "顶层不是 JSON 对象"
 
 
+class _TextDeltaFilter:
+    """流式正文过滤器：把写进正文的 `<tool_call>…</tool_call>` 块挡在显示层之外。
+
+    背景：本地模型不产原生 tool_calls，而是把调用写进正文，执行侧靠
+    _extract_text_tool_calls 从**完整 content** 里解析。但 delta 是边生成边下发的，
+    不过滤就会把整段 JSON 逐字打到气泡里，直到 done 用干净正文覆盖——
+    实测第一轮 1.15s~2.00s 全是这段裸 JSON。
+
+    只作用于下发路径，不碰 round_cols / content，解析与执行完全不受影响。
+    """
+
+    OPEN = "<tool_call>"
+    CLOSE = "</tool_call>"
+
+    __slots__ = ("_buf", "_suppress")
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._suppress = False
+
+    @staticmethod
+    def _tail_prefix(text: str, marker: str) -> int:
+        """text 末尾有多少字符正好是 marker 的前缀（标记会被 token 切开，必须跨块判断）。"""
+        limit = min(len(text), len(marker) - 1)
+        for k in range(limit, 0, -1):
+            if text.endswith(marker[:k]):
+                return k
+        return 0
+
+    def feed(self, chunk: str) -> str:
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            if self._suppress:
+                idx = self._buf.find(self.CLOSE)
+                if idx < 0:
+                    keep = self._tail_prefix(self._buf, self.CLOSE)
+                    self._buf = self._buf[-keep:] if keep else ""
+                    break
+                self._buf = self._buf[idx + len(self.CLOSE):]
+                self._suppress = False
+                continue
+            idx = self._buf.find(self.OPEN)
+            if idx < 0:
+                keep = self._tail_prefix(self._buf, self.OPEN)
+                if keep:
+                    out.append(self._buf[:-keep])
+                    self._buf = self._buf[-keep:]
+                else:
+                    out.append(self._buf)
+                    self._buf = ""
+                break
+            out.append(self._buf[:idx])
+            self._buf = self._buf[idx + len(self.OPEN):]
+            self._suppress = True
+        return "".join(out)
+
+    def flush(self) -> str:
+        """收尾：仍在抑制中说明调用块没闭合，剩余丢弃即可（执行用的是原始 content）。"""
+        rest = "" if self._suppress else self._buf
+        self._buf = ""
+        return rest
+
+
 def _extract_text_tool_calls(content: str) -> tuple[list[dict[str, Any]], str]:
     """兜底：本地模型常把工具调用写进文本 `<tool_call>{...}</tool_call>`，解析成伪 tool_calls。
 
@@ -2008,17 +2073,23 @@ async def chat_stream(req: Request) -> StreamingResponse:
                         # 上一轮若为重资源工具让过显存（出图前卸载了对话模型），
                         # 这里把它拉回来；没卸载过时 is_loaded() 为真，直接跳过。
                         if not is_cloud and not engine.is_loaded():
-                            yield f"data: {json.dumps({'type': 'tool', 'tool': '正在重新加载对话模型（上一轮为出图让出过显存）'}, ensure_ascii=False)}\n\n"
+                            yield f"data: {json.dumps({'type': 'notice', 'text': '正在重新加载对话模型（上一轮为出图让出过显存）'}, ensure_ascii=False)}\n\n"
                             engine.load(_active_model_cfg())
                         round_cols: list[str] = []
                         msg: dict[str, Any] = {}
+                        _df = _TextDeltaFilter()
                         for _kind, _payload in engine.complete_stream(cur, settings, tool_defs):
                             if _kind == "delta":
                                 round_cols.append(_payload)
                                 _persist_partial(round_cols)
-                                yield f"data: {json.dumps({'type': 'delta', 'text': _payload}, ensure_ascii=False)}\n\n"
+                                _out = _df.feed(_payload)
+                                if _out:
+                                    yield f"data: {json.dumps({'type': 'delta', 'text': _out}, ensure_ascii=False)}\n\n"
                             else:
                                 msg = _payload
+                        _tail = _df.flush()
+                        if _tail:
+                            yield f"data: {json.dumps({'type': 'delta', 'text': _tail}, ensure_ascii=False)}\n\n"
                         tool_calls = msg.get("tool_calls") or []
                         content = msg.get("content") or "".join(round_cols)
                         if not tool_calls:
@@ -2146,7 +2217,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                 if _heavy and engine.is_loaded():
                                     engine.unload()
                                     # 当场告知：出图要跑几十秒，等工具返回再提示就晚了
-                                    yield f"data: {json.dumps({'type': 'tool', 'tool': tname + '：已释放对话模型，正在生成…'}, ensure_ascii=False)}\n\n"
+                                    yield f"data: {json.dumps({'type': 'notice', 'text': tname + '：已释放对话模型，正在生成…'}, ensure_ascii=False)}\n\n"
                             result: dict[str, Any] = {}
                             try:
                                 result = tools.execute_tool(
@@ -2197,13 +2268,19 @@ async def chat_stream(req: Request) -> StreamingResponse:
                         })
                         final_cols: list[str] = []
                         final_msg: dict[str, Any] = {}
+                        _df = _TextDeltaFilter()
                         for _kind, _payload in engine.complete_stream(cur, settings, []):
                             if _kind == "delta":
                                 final_cols.append(_payload)
                                 _persist_partial(final_cols)
-                                yield f"data: {json.dumps({'type': 'delta', 'text': _payload}, ensure_ascii=False)}\n\n"
+                                _out = _df.feed(_payload)
+                                if _out:
+                                    yield f"data: {json.dumps({'type': 'delta', 'text': _out}, ensure_ascii=False)}\n\n"
                             else:
                                 final_msg = _payload
+                        _tail = _df.flush()
+                        if _tail:
+                            yield f"data: {json.dumps({'type': 'delta', 'text': _tail}, ensure_ascii=False)}\n\n"
                         answer = final_msg.get("content") or "".join(final_cols)
                         # 收尾仍无可见文本时，依次回退：工具轮累积正文 → 工具参数携带正文
                         if not answer.strip():
@@ -2218,10 +2295,16 @@ async def chat_stream(req: Request) -> StreamingResponse:
 
                 if not agent_ok:
                     collected: list[str] = []
+                    _df = _TextDeltaFilter()
                     for delta in engine.chat_stream(messages, settings):
                         collected.append(delta)
                         _persist_partial(collected)
-                        yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
+                        _out = _df.feed(delta)
+                        if _out:
+                            yield f"data: {json.dumps({'type': 'delta', 'text': _out}, ensure_ascii=False)}\n\n"
+                    _tail = _df.flush()
+                    if _tail:
+                        yield f"data: {json.dumps({'type': 'delta', 'text': _tail}, ensure_ascii=False)}\n\n"
                     answer = clean_think("".join(collected))
                 else:
                     # 正文已在流式过程中逐块下发，这里只做清洗；
@@ -2230,20 +2313,32 @@ async def chat_stream(req: Request) -> StreamingResponse:
             else:
                 # ---- 普通流式对话 ----
                 collected: list[str] = []
+                _df = _TextDeltaFilter()
                 for delta in engine.chat_stream(messages, settings):
                     collected.append(delta)
                     _persist_partial(collected)
-                    yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
+                    _out = _df.feed(delta)
+                    if _out:
+                        yield f"data: {json.dumps({'type': 'delta', 'text': _out}, ensure_ascii=False)}\n\n"
+                _tail = _df.flush()
+                if _tail:
+                    yield f"data: {json.dumps({'type': 'delta', 'text': _tail}, ensure_ascii=False)}\n\n"
                 answer = clean_think("".join(collected))
 
             # 偶发空生成兜底：模型首轮 EOS / 上下文错位，或弱模型把正文包进工具调用块时，
             # 重建上下文普通流式重试一次；重试内容逐条下发给前端。
             if not answer.strip():
                 retry_cols: list[str] = []
+                _df = _TextDeltaFilter()
                 for delta in engine.chat_stream(messages, settings):
                     retry_cols.append(delta)
                     _persist_partial(retry_cols)
-                    yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
+                    _out = _df.feed(delta)
+                    if _out:
+                        yield f"data: {json.dumps({'type': 'delta', 'text': _out}, ensure_ascii=False)}\n\n"
+                _tail = _df.flush()
+                if _tail:
+                    yield f"data: {json.dumps({'type': 'delta', 'text': _tail}, ensure_ascii=False)}\n\n"
                 retry_raw = "".join(retry_cols)
                 retry_calls, retry_remainder = _extract_text_tool_calls(retry_raw)
                 if retry_remainder.strip():

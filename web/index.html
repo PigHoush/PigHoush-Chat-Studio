@@ -1762,6 +1762,7 @@ async function send(){
         if(json.type==='delta'){stopWait(); answer+=json.text; repaint();}
         else if(json.type==='warning'){toolTip+='<div class="tool-tip" style="color:var(--err)">⚠️ '+escapeHtml(json.text||'')+'</div>'; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
         else if(json.type==='sources'){aiMsg.sources=json.sources; aiMsg.sourceQuery=json.query||''; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
+        else if(json.type==='notice'){stopWait(); toolTip='<div class="tool-tip">⏳ '+escapeHtml(json.text||'')+'</div>'; repaint();}
         else if(json.type==='tool'){
           stopWait();
           const tipName=escapeHtml(json.tool||'');
