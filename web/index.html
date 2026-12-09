@@ -706,10 +706,20 @@ window.sizeGo=function(el){
   const card=el.closest('.sizecard');
   if(!card)return;
   const id=card.dataset.id, w=+card.dataset.w||0, h=+card.dataset.h||0;
+  // 点击即反馈，避免等网络往返时看着没反应
   card.innerHTML='<div class="sc-title">🎨 出图设置</div><div class="sc-note">已选 '
     +(w&&h?(w+' × '+h):'默认尺寸')+'，正在生成…</div>';
   fetch('/api/agent/size',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({id:id,width:w,height:h})}).catch(()=>{});
+    body:JSON.stringify({id:id,width:w,height:h})})
+    .then(r=>r.json().catch(()=>null))
+    .then(d=>{
+      if(!d||!d.ok){
+        // 45 秒没选，服务端已经按默认尺寸跑过去了，这时再点没有意义
+        card.innerHTML='<div class="sc-title">🎨 出图设置</div>'
+          +'<div class="sc-note">这次已经按默认尺寸跑了，下次出图再选。</div>';
+      }
+    })
+    .catch(()=>{});
 };
 function renderMd(src){
   let blocks=[];
