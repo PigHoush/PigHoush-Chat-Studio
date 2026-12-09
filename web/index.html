@@ -128,6 +128,7 @@
   .msg.assistant .bubble{background:var(--assistant);border:1px solid var(--border)}
   .bubble .images{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
   .bubble .images img{max-width:180px;max-height:140px;border-radius:8px;border:1px solid var(--border)}
+  .bubble .images.gen img{max-width:320px;max-height:320px}
   .bubble .tool-tip{font-size:11px;color:var(--sub);margin-bottom:6px;opacity:.85}
   .code{background:#0d0f13;border:1px solid var(--border);border-radius:8px;padding:10px;margin:6px 0;overflow-x:auto;font-family:Consolas,monospace;font-size:12.5px;white-space:pre-wrap;word-break:break-word}
   .bubble code{background:var(--panel3);padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:12.5px}
@@ -620,6 +621,11 @@ const state = { convId:null, messages:[], images:[], sending:false, defaults:{},
 
 // ---------- Markdown ----------
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+// 图片条：big=true 用于 AI 产出的成品图（放大 + 懒加载）
+function imagesBlock(list, big){
+  if(!list||!list.length)return '';
+  return '<div class="images'+(big?' gen':'')+'">'+list.map(u=>`<img src="${escapeHtml(u)}" loading="lazy">`).join('')+'</div>';
+}
 function renderMd(src){
   let blocks=[];
   let html=escapeHtml(src).replace(/```([\s\S]*?)```/g,(m,code)=>{blocks.push('<div class="code">'+escapeHtml(code.replace(/^\n/,''))+'</div>');return '\x00'+(blocks.length-1)+'\x00'});
@@ -1118,7 +1124,7 @@ function msgNode(m){
   const el=document.createElement('div');
   el.className='msg '+m.role;
   const av=m.role==='user'?'我':'AI';
-  const imgs=(m.images&&m.images.length)?`<div class="images">${m.images.map(u=>`<img src="${u}">`).join('')}</div>`:'';
+  const imgs=imagesBlock(m.images, m.role==='assistant');
   const bodyHtml=m.role==='assistant'?renderMd(m.content):escapeHtml(m.content);
   const srcHtml=m.sources?sourcesBlock(m.sources,m.sourceQuery||''):'';
   el.innerHTML=`<div class="avatar">${av}</div><div class="bubble">${imgs}${bodyHtml}${srcHtml}</div>`;
@@ -1610,10 +1616,11 @@ async function send(){
       for(const line of lines){
         if(!line.startsWith('data:'))continue;
         const json=JSON.parse(line.slice(5).trim());
-        if(json.type==='delta'){answer+=json.text; bubble.innerHTML=toolTip+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;}
-        else if(json.type==='warning'){toolTip+='<div class="tool-tip" style="color:var(--err)">⚠️ '+escapeHtml(json.text||'')+'</div>'; bubble.innerHTML=toolTip+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
-        else if(json.type==='sources'){aiMsg.sources=json.sources; aiMsg.sourceQuery=json.query||''; bubble.innerHTML=toolTip+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
-        else if(json.type==='tool'){toolTip='<div class="tool-tip">🔧 调用工具：'+escapeHtml(json.tool||'')+'</div>';}
+        if(json.type==='delta'){answer+=json.text; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;}
+        else if(json.type==='warning'){toolTip+='<div class="tool-tip" style="color:var(--err)">⚠️ '+escapeHtml(json.text||'')+'</div>'; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
+        else if(json.type==='sources'){aiMsg.sources=json.sources; aiMsg.sourceQuery=json.query||''; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
+        else if(json.type==='tool'){toolTip='<div class="tool-tip">🔧 调用工具：'+escapeHtml(json.tool||'')+'</div>'; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;}
+        else if(json.type==='image'){aiMsg.images=json.items||[]; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;}
         else if(json.type==='confirm'){
           const label=json.tool||'', path=json.path||'', preview=(json.preview||'').slice(0,120);
           const exist=json.exists?'（已存在，将覆盖）':'';
@@ -1628,7 +1635,7 @@ async function send(){
             toolTip='<div class="tool-tip">⏭ 已取消写入：'+escapeHtml(path)+'</div>';
           }
         }
-        else if(json.type==='done'){answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg); bubble.innerHTML=toolTip+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
+        else if(json.type==='done'){answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg); bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
         else if(json.type==='followups'){ renderFollowups(aiNode, json.items||[]); }
         else if(json.type==='error'){bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(json.error)}</span>`;}
       }
