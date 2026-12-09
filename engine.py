@@ -9,8 +9,11 @@ import base64
 import gc
 import io
 import json
+import queue
 import re
 import threading
+import traceback
+from concurrent import futures
 from pathlib import Path
 from typing import Any, Optional
 
@@ -39,8 +42,12 @@ def clean_think(text: str) -> str:
 
 def encode_image_data_uri(data_uri: str, max_edge: int) -> str:
     """把上传的图片压缩重编码为 JPEG data_uri，控制体积与上下文占用。"""
-    if not data_uri or not str(data_uri).startswith("data:image/"):
+    if not data_uri:
         return data_uri
+    if not str(data_uri).startswith("data:image/"):
+        # 原来这里原样透传，非图片内容会被当成图片塞给模型、且用户毫无提示。
+        # 改成抛错，让 chat_stream 收进 image_errors 并以 warning 事件告知前端。
+        raise ValueError("图片数据格式不对：应为 data:image/... 开头的 base64 内容")
     header, _, b64 = str(data_uri).partition(",")
     raw = base64.b64decode(b64)
     with Image.open(io.BytesIO(raw)) as pil:
@@ -137,6 +144,12 @@ class Engine:
         # 本地 llama.cpp 实例非线程安全：对话/翻译/摘要等所有本地推理
         # 必须经这把锁串行化，避免并发调用把上下文写坏而产生空回答。
         self._infer_lock = threading.RLock()
+        # 本地流式生成固定跑在这唯一一条线程上。Starlette 会把同步生成器的
+        # 每次 next() 派到线程池里的任意线程，而 RLock 只能由加锁线程释放，
+        # 中途换线程就会抛 "cannot release un-acquired lock"。
+        self._stream_pool = futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="llm-stream"
+        )
         self.llm: Optional[Llama] = None
         self._settings: Optional[dict] = None
         self._cloud: Optional[dict] = None
@@ -448,24 +461,154 @@ class Engine:
             resp = self.llm.create_chat_completion(**kwargs)
         return resp["choices"][0]["message"]
 
+    def complete_stream(self, messages: list[dict], settings: dict,
+                        tools: Optional[list[dict]] = None):
+        """带工具的流式输出：边生成边吐字，流结束后给出完整 message。
+
+        逐条 yield ("delta", 文本片段)，供上层实时下发；
+        最后 yield ("message", 完整 message dict)，可能带 tool_calls。
+
+        云端带 tools 时走流式并在途中累积 tool_calls 分片；本地模型与无工具
+        场景回退原来的非流式实现，行为完全不变。
+        """
+        if self._cloud is None:
+            # 本地模型的工具调用是写进 system 的文本块（<tool_call>），不需要等
+            # 完整 tool_calls 才能决定下一步，所以照样可以边生成边吐字；
+            # 结束后把整段文本交给上层去解析调用块。
+            parts: list[str] = []
+            for piece in self.chat_stream(messages, settings):
+                parts.append(piece)
+                yield ("delta", piece)
+            yield ("message", {"role": "assistant", "content": "".join(parts)})
+            return
+        if not tools:
+            yield ("message", self.complete(messages, settings, tools))
+            return
+
+        cfg = self._cloud
+        params = self._params(settings)
+        payload: dict[str, Any] = {
+            "model": cfg.get("cloud_model") or "",
+            "messages": messages,
+            "stream": True,
+            "max_tokens": params["max_tokens"],
+            "temperature": params["temperature"],
+            "top_p": params["top_p"],
+            "tools": tools,
+            "tool_choice": "auto",
+        }
+        headers = self._cloud_headers(cfg.get("api_key") or "")
+        urls = self._cloud_urls(cfg.get("base_url") or "")
+        if not urls:
+            raise RuntimeError("云端模型缺少接口地址，请在模型档案里补上 base_url")
+
+        content_parts: list[str] = []
+        reasoning: list[str] = []
+        # index -> 累积后的 tool_call；OpenAI 流式把 name 与 arguments 拆成多片
+        calls: dict[int, dict] = {}
+        got_content = False
+
+        try:
+            with httpx.Client(timeout=httpx.Timeout(180.0, connect=20.0)) as client:
+                for idx, url in enumerate(urls):
+                    with client.stream("POST", url, json=payload, headers=headers) as resp:
+                        if resp.status_code == 404 and idx < len(urls) - 1:
+                            resp.read()
+                            continue
+                        if resp.status_code >= 400:
+                            raise RuntimeError(
+                                self._cloud_err(resp.status_code, resp.read().decode("utf-8", "replace"))
+                            )
+                        for line in resp.iter_lines():
+                            if not line:
+                                continue
+                            if line.startswith("data:"):
+                                line = line[5:].strip()
+                            if line == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(line)
+                                delta = (obj.get("choices") or [{}])[0].get("delta") or {}
+                            except Exception:
+                                continue
+                            for tc in delta.get("tool_calls") or []:
+                                i = tc.get("index", 0)
+                                slot = calls.setdefault(i, {
+                                    "id": "", "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                })
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["function"]["name"] = fn["name"]
+                                if fn.get("arguments"):
+                                    slot["function"]["arguments"] += fn["arguments"]
+                            piece = delta.get("content")
+                            think = delta.get("reasoning_content") or delta.get("reasoning")
+                            if think:
+                                reasoning.append(str(think))
+                            if piece:
+                                got_content = True
+                                content_parts.append(piece)
+                                yield ("delta", piece)
+                    break
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("在线接口响应超时：既可能是网络慢，也可能是该模型排队，换一个模型或稍后重试") from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"连不上在线接口（{type(exc).__name__}）：检查网络、代理与接口地址") from exc
+
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+        if calls:
+            message["tool_calls"] = [calls[k] for k in sorted(calls)]
+        # 推理类模型只给 reasoning_content：当正文兜底，避免整段空回答
+        if not got_content and reasoning and not calls:
+            message["content"] = "".join(reasoning)
+            yield ("delta", message["content"])
+        yield ("message", message)
+
     def chat_stream(self, messages: list[dict], settings: dict):
         if self._cloud is not None:
             yield from self._cloud_stream(messages, settings)
             return
-        if self.llm is None:
+        llm = self.llm
+        if llm is None:
             raise RuntimeError("模型尚未加载。")
         kwargs = self._params(settings)
         kwargs["messages"] = messages
         kwargs["stream"] = True
-        with self._infer_lock:
-            stream = self.llm.create_chat_completion(**kwargs)
-            for chunk in stream:
-                try:
-                    delta = chunk["choices"][0]["delta"].get("content")
-                except (KeyError, IndexError, TypeError):
-                    delta = None
-                if delta:
-                    yield delta
+
+        # 本地推理非线程安全，且 RLock 必须由加锁线程释放。把整段生成交给
+        # 唯一的工作线程，主线程只从队列取字：无论上层在哪条线程 next()，
+        # 锁都在 worker 线程内部成对持有，不会跨线程释放。
+        q: queue.Queue = queue.Queue()
+
+        def _worker() -> None:
+            try:
+                with self._infer_lock:
+                    stream = llm.create_chat_completion(**kwargs)
+                    for chunk in stream:
+                        try:
+                            piece = chunk["choices"][0]["delta"].get("content")
+                        except (KeyError, IndexError, TypeError):
+                            piece = None
+                        if piece:
+                            q.put(("delta", piece))
+            except BaseException as exc:  # noqa: BLE001
+                q.put(("error", exc))
+            finally:
+                q.put(("done", None))
+
+        self._stream_pool.submit(_worker)
+
+        while True:
+            kind, payload = q.get()
+            if kind == "delta":
+                yield payload
+            elif kind == "error":
+                raise payload
+            else:
+                return
 
     def chat(self, messages: list[dict], settings: dict) -> str:
         if self._cloud is not None:

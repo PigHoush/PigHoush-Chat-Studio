@@ -1611,6 +1611,7 @@ async function send(){
         if(!line.startsWith('data:'))continue;
         const json=JSON.parse(line.slice(5).trim());
         if(json.type==='delta'){answer+=json.text; bubble.innerHTML=toolTip+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;}
+        else if(json.type==='warning'){toolTip+='<div class="tool-tip" style="color:var(--err)">⚠️ '+escapeHtml(json.text||'')+'</div>'; bubble.innerHTML=toolTip+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
         else if(json.type==='sources'){aiMsg.sources=json.sources; aiMsg.sourceQuery=json.query||''; bubble.innerHTML=toolTip+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
         else if(json.type==='tool'){toolTip='<div class="tool-tip">🔧 调用工具：'+escapeHtml(json.tool||'')+'</div>';}
         else if(json.type==='confirm'){
@@ -1627,7 +1628,7 @@ async function send(){
             toolTip='<div class="tool-tip">⏭ 已取消写入：'+escapeHtml(path)+'</div>';
           }
         }
-        else if(json.type==='done'){answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg);}
+        else if(json.type==='done'){answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg); bubble.innerHTML=toolTip+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
         else if(json.type==='followups'){ renderFollowups(aiNode, json.items||[]); }
         else if(json.type==='error'){bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(json.error)}</span>`;}
       }

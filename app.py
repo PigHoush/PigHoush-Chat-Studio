@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import traceback
 import urllib.request
 import uuid
 import webbrowser
@@ -1503,12 +1504,20 @@ async def chat_stream(req: Request) -> StreamingResponse:
     # 压缩并落盘本次图片（纯文字模型不收图）
     max_edge = int(settings.get("max_image_edge", 1024))
     images: list[str] = []
+    image_errors: list[str] = []
     if vision:
-        for uri in raw_images:
+        for idx, uri in enumerate(raw_images):
             try:
                 images.append(encode_image_data_uri(uri, max_edge))
-            except Exception:
-                continue
+            except Exception as exc:  # noqa: BLE001
+                # 不再静默丢图：记下来，在流里明确告知前端是哪一张、为什么失败
+                image_errors.append(
+                    f"第 {idx + 1} 张图片没能处理：{type(exc).__name__}: {exc}"
+                )
+    elif raw_images:
+        image_errors.append(
+            f"当前模型不支持看图，已忽略 {len(raw_images)} 张图片；换一个 VL 模型再试"
+        )
 
     history = conv.get("messages", [])
     # 纯文字模型：剥离历史消息里的图片，只保留文字
@@ -1559,6 +1568,10 @@ async def chat_stream(req: Request) -> StreamingResponse:
             # 确保模型已加载（预加载未完成时在此阻塞等待）
             if not engine.is_loaded():
                 engine.load(_active_model_cfg())
+
+            if image_errors:
+                for _warn in image_errors:
+                    yield f"data: {json.dumps({'type': 'warning', 'text': _warn}, ensure_ascii=False)}\n\n"
 
             if rag_sources:
                 yield f"data: {json.dumps({'type': 'sources', 'sources': rag_sources, 'query': message}, ensure_ascii=False)}\n\n"
@@ -1651,16 +1664,26 @@ async def chat_stream(req: Request) -> StreamingResponse:
                     pass
 
             if tool_defs:
-                # ---- Agent 工具调用编排（非流式循环，最多 3 轮）----
+                # ---- Agent 工具调用编排（流式循环，最多 3 轮）----
+                # 每轮都边生成边下发：带 tool_calls 的轮结束后执行工具再进下一轮，
+                # 不再攒完一次性吐出，云端开工具时也能逐字看到回答。
                 cur = list(messages)
                 agent_ok = True
                 answer_parts: list[str] = []
                 tool_fallback = ""  # 工具参数里携带的可展示正文（如 write_file.content）
                 try:
                     for _ in range(3):
-                        msg = engine.complete(cur, settings, tool_defs)
+                        round_cols: list[str] = []
+                        msg: dict[str, Any] = {}
+                        for _kind, _payload in engine.complete_stream(cur, settings, tool_defs):
+                            if _kind == "delta":
+                                round_cols.append(_payload)
+                                _persist_partial(round_cols)
+                                yield f"data: {json.dumps({'type': 'delta', 'text': _payload}, ensure_ascii=False)}\n\n"
+                            else:
+                                msg = _payload
                         tool_calls = msg.get("tool_calls") or []
-                        content = msg.get("content") or ""
+                        content = msg.get("content") or "".join(round_cols)
                         if not tool_calls:
                             # 兜底：解析模型写进文本的 <tool_call> 块
                             tool_calls, content = _extract_text_tool_calls(content)
@@ -1727,9 +1750,17 @@ async def chat_stream(req: Request) -> StreamingResponse:
                             else:
                                 yield f"data: {json.dumps({'type': 'tool', 'tool': tname, 'arguments': args}, ensure_ascii=False)}\n\n"
                     else:
-                        # 轮次用尽，再取一次最终回答
-                        msg = engine.complete(cur, settings, tool_defs)
-                        answer = msg.get("content") or ""
+                        # 轮次用尽，再取一次最终回答（同样流式下发）
+                        final_cols: list[str] = []
+                        final_msg: dict[str, Any] = {}
+                        for _kind, _payload in engine.complete_stream(cur, settings, tool_defs):
+                            if _kind == "delta":
+                                final_cols.append(_payload)
+                                _persist_partial(final_cols)
+                                yield f"data: {json.dumps({'type': 'delta', 'text': _payload}, ensure_ascii=False)}\n\n"
+                            else:
+                                final_msg = _payload
+                        answer = final_msg.get("content") or "".join(final_cols)
                         # 收尾仍无可见文本时，依次回退：工具轮累积正文 → 工具参数携带正文
                         if not answer.strip():
                             if answer_parts:
@@ -1749,9 +1780,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
                         yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
                     answer = clean_think("".join(collected))
                 else:
+                    # 正文已在流式过程中逐块下发，这里只做清洗；
+                    # 最终显示由前端收到 done 后按 answer 重绘，保证与落盘内容一致。
                     answer = clean_think(answer)
-                    if answer:
-                        yield f"data: {json.dumps({'type': 'delta', 'text': answer}, ensure_ascii=False)}\n\n"
             else:
                 # ---- 普通流式对话 ----
                 collected: list[str] = []
@@ -1835,6 +1866,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
             if followups:
                 yield f"data: {json.dumps({'type': 'followups', 'items': followups}, ensure_ascii=False)}\n\n"
         except Exception as exc:  # noqa: BLE001
+            # 原来只把 str(exc) 发给前端，服务端日志啥也不留；
+            # 像 "cannot release un-acquired lock" 这种只有一句话的错误无法定位出处。
+            traceback.print_exc()
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(sse_gen(), media_type="text/event-stream",
