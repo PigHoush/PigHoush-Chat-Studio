@@ -129,6 +129,22 @@
   .bubble .images{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
   .bubble .images img{max-width:180px;max-height:140px;border-radius:8px;border:1px solid var(--border)}
   .bubble .images.gen img{max-width:320px;max-height:320px}
+  /* 出图尺寸卡 */
+  .sizecard{margin:4px 0 2px;border:1px solid var(--border);border-radius:11px;background:var(--panel2);padding:11px 12px;max-width:520px}
+  .sizecard .sc-title{font-size:11.5px;color:var(--sub);margin-bottom:7px}
+  .sizecard .sc-prompt{font-size:12px;color:var(--text);background:var(--panel3);border-radius:8px;padding:7px 9px;line-height:1.5;margin-bottom:10px;max-height:52px;overflow:hidden}
+  .sizecard .sc-row{display:flex;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap}
+  .sizecard .sc-label{font-size:11px;color:var(--sub);width:34px;flex:none}
+  .sizecard .chip{padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:var(--panel);color:var(--sub);font-family:inherit;font-size:11.5px;cursor:pointer;line-height:1.5}
+  .sizecard .chip:hover{color:var(--text);border-color:var(--accent)}
+  .sizecard .chip.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  .sizecard .sc-out{margin-left:auto;font-size:11.5px;color:var(--sub)}
+  .sizecard .sc-out b{color:var(--text);font-variant-numeric:tabular-nums}
+  .sizecard .sc-foot{display:flex;align-items:center;gap:8px;margin-top:9px;padding-top:8px;border-top:1px solid var(--border)}
+  .sizecard .sc-go{padding:6px 15px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-family:inherit;font-size:12px;font-weight:600;cursor:pointer}
+  .sizecard .sc-go:hover{filter:brightness(1.1)}
+  .sizecard .hint{font-size:10.5px;color:var(--sub);margin-left:auto}
+  .sizecard .sc-note{font-size:12px;color:var(--sub);line-height:1.6}
   .bubble .tool-tip{font-size:11px;color:var(--sub);margin-bottom:6px;opacity:.85}
   .code{background:#0d0f13;border:1px solid var(--border);border-radius:8px;padding:10px;margin:6px 0;overflow-x:auto;font-family:Consolas,monospace;font-size:12.5px;white-space:pre-wrap;word-break:break-word}
   .bubble code{background:var(--panel3);padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:12.5px}
@@ -626,6 +642,75 @@ function imagesBlock(list, big){
   if(!list||!list.length)return '';
   return '<div class="images'+(big?' gen':'')+'">'+list.map(u=>`<img src="${escapeHtml(u)}" loading="lazy">`).join('')+'</div>';
 }
+
+// ---------- 出图尺寸卡：比例与分辨率都按 Z-Image 的定义来，这里只做换算与展示 ----------
+function calcSize(ratio, long, min, max, step){
+  const p=String(ratio||'1:1').split(':').map(Number);
+  const rw=p[0]||1, rh=p[1]||1;
+  let w,h;
+  if(rw>=rh){ w=long; h=long*rh/rw; } else { h=long; w=long*rw/rh; }
+  // 短边不能低于下限：抬短边，按比例反推长边
+  if(Math.min(w,h)<min){ if(w<=h){ w=min; h=min*rh/rw; } else { h=min; w=min*rw/rh; } }
+  const snap=v=>Math.max(min,Math.min(max,Math.round(v/step)*step));
+  return [snap(w),snap(h)];
+}
+function guessRatio(w,h,ratios){
+  if(!ratios||!ratios.length)return '1:1';
+  const target=(w||1)/(h||1);
+  let best=ratios[0].id, diff=1e9;
+  ratios.forEach(r=>{
+    const p=String(r.id).split(':').map(Number);
+    const d=Math.abs((p[0]||1)/(p[1]||1)-target);
+    if(d<diff){diff=d;best=r.id;}
+  });
+  return best;
+}
+function sizeCardHtml(j){
+  const ratios=j.ratios||[];
+  const min=j.min||512, max=j.max||1280, step=j.step||64;
+  const w0=j.width||768, h0=j.height||768;
+  const r0=guessRatio(w0,h0,ratios);
+  const long0=Math.max(w0,h0);
+  const longs=[512,768,1024,1280].filter(v=>v>=min&&v<=max);
+  const d=j.default||{width:768,height:768};
+  return '<div class="sizecard" data-id="'+escapeHtml(j.id||'')+'" data-min="'+min+'" data-max="'+max+'" data-step="'+step
+    +'" data-r="'+escapeHtml(r0)+'" data-long="'+long0+'" data-w="'+w0+'" data-h="'+h0+'">'
+    +'<div class="sc-title">🎨 出图设置</div>'
+    +'<div class="sc-prompt">'+escapeHtml(String(j.prompt||'').slice(0,160))+'</div>'
+    +'<div class="sc-row"><span class="sc-label">比例</span>'
+    +ratios.map(r=>'<button class="chip'+(r.id===r0?' on':'')+'" data-r="'+escapeHtml(r.id)+'" onclick="sizePick(this)">'+escapeHtml(r.label||r.id)+'</button>').join('')
+    +'</div>'
+    +'<div class="sc-row"><span class="sc-label">长边</span>'
+    +longs.map(v=>'<button class="chip'+(v===long0?' on':'')+'" data-l="'+v+'" onclick="sizePick(this)">'+v+'</button>').join('')
+    +'<span class="sc-out">实际尺寸 <b>'+w0+' × '+h0+'</b></span></div>'
+    +'<div class="sc-foot"><button class="sc-go" onclick="sizeGo(this)">生成</button>'
+    +'<span class="hint">'+(j.wait||45)+' 秒不选就按 '+d.width+'×'+d.height+' 走</span></div>'
+    +'</div>';
+}
+window.sizePick=function(el){
+  const card=el.closest('.sizecard');
+  if(!card)return;
+  if(el.dataset.r){
+    card.dataset.r=el.dataset.r;
+    card.querySelectorAll('[data-r]').forEach(x=>x.classList.toggle('on',x===el));
+  }else if(el.dataset.l){
+    card.dataset.long=el.dataset.l;
+    card.querySelectorAll('[data-l]').forEach(x=>x.classList.toggle('on',x===el));
+  }
+  const wh=calcSize(card.dataset.r,+card.dataset.long,+card.dataset.min,+card.dataset.max,+card.dataset.step);
+  card.dataset.w=wh[0]; card.dataset.h=wh[1];
+  const out=card.querySelector('.sc-out');
+  if(out)out.innerHTML='实际尺寸 <b>'+wh[0]+' × '+wh[1]+'</b>';
+};
+window.sizeGo=function(el){
+  const card=el.closest('.sizecard');
+  if(!card)return;
+  const id=card.dataset.id, w=+card.dataset.w||0, h=+card.dataset.h||0;
+  card.innerHTML='<div class="sc-title">🎨 出图设置</div><div class="sc-note">已选 '
+    +(w&&h?(w+' × '+h):'默认尺寸')+'，正在生成…</div>';
+  fetch('/api/agent/size',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id:id,width:w,height:h})}).catch(()=>{});
+};
 function renderMd(src){
   let blocks=[];
   let html=escapeHtml(src).replace(/```([\s\S]*?)```/g,(m,code)=>{blocks.push('<div class="code">'+escapeHtml(code.replace(/^\n/,''))+'</div>');return '\x00'+(blocks.length-1)+'\x00'});
@@ -1631,6 +1716,7 @@ async function send(){
           const t0=Date.now();
           waitTimer=setInterval(()=>paintTip(Math.floor((Date.now()-t0)/1000)),1000);
         }
+        else if(json.type==='size'){stopWait(); toolTip=sizeCardHtml(json); repaint();}
         else if(json.type==='image'){stopWait(); aiMsg.images=json.items||[]; repaint();}
         else if(json.type==='confirm'){
           const label=json.tool||'', path=json.path||'', preview=(json.preview||'').slice(0,120);
