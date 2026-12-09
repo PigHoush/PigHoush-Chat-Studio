@@ -139,6 +139,9 @@
   .sizecard .chip:hover{color:var(--text);border-color:var(--accent)}
   .sizecard .chip.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
   .sizecard .sc-out{margin-left:auto;font-size:11.5px;color:var(--sub)}
+  .sizecard .sc-selwrap{flex:1 1 auto;min-width:0}
+  .sizecard .sc-sel{width:100%;padding:5px 9px;border:1px solid var(--border);border-radius:8px;background:var(--panel);color:var(--text);font-family:inherit;font-size:12px;cursor:pointer}
+  .sizecard .sc-sel:focus{outline:none;border-color:var(--accent)}
   .sizecard .sc-out b{color:var(--text);font-variant-numeric:tabular-nums}
   .sizecard .sc-foot{display:flex;align-items:center;gap:8px;margin-top:9px;padding-top:8px;border-top:1px solid var(--border)}
   .sizecard .sc-go{padding:6px 15px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-family:inherit;font-size:12px;font-weight:600;cursor:pointer}
@@ -665,42 +668,83 @@ function guessRatio(w,h,ratios){
   });
   return best;
 }
+let SC_TIERS=[];
+// 从档位表里取某个比例的全部尺寸（1024 / 1280 / 1536 三档）
+function scSizesFor(ratio, tiers){
+  const out=[];
+  (tiers||[]).forEach(t=>{
+    (t.sizes||[]).forEach(s=>{
+      if(s.ratio===ratio)out.push({tier:t.tier,label:t.label,w:s.width,h:s.height});
+    });
+  });
+  return out;
+}
+function scTierName(label){
+  // "1024 档 · 约 100 万像素" → "1024 档"
+  return String(label||'').split(' · ')[0];
+}
+function scSelHtml(ratio, w, h, tiers){
+  const list=scSizesFor(ratio, tiers);
+  if(!list.length)return '';
+  return '<select class="sc-sel" onchange="sizePickSel(this)">'
+    + list.map(o=>'<option value="'+o.w+'x'+o.h+'"'+((o.w===w&&o.h===h)?' selected':'')+'>'
+        + escapeHtml(scTierName(o.label))+' · '+o.w+'×'+o.h+'</option>').join('')
+    + '</select>';
+}
 function sizeCardHtml(j){
   const ratios=j.ratios||[];
-  const min=j.min||512, max=j.max||1280, step=j.step||64;
+  const tiers=j.tiers||[];
+  SC_TIERS=tiers;
+  const min=j.min||512, max=j.max||2048, step=j.step||16;
   const w0=j.width||768, h0=j.height||768;
   const r0=guessRatio(w0,h0,ratios);
-  const long0=Math.max(w0,h0);
-  const longs=[512,768,1024,1280].filter(v=>v>=min&&v<=max);
-  const d=j.default||{width:768,height:768};
+  const ex=j.exec||j.default||{width:768,height:768};
   return '<div class="sizecard" data-id="'+escapeHtml(j.id||'')+'" data-min="'+min+'" data-max="'+max+'" data-step="'+step
-    +'" data-r="'+escapeHtml(r0)+'" data-long="'+long0+'" data-w="'+w0+'" data-h="'+h0+'">'
+    +'" data-r="'+escapeHtml(r0)+'" data-w="'+w0+'" data-h="'+h0+'">'
     +'<div class="sc-title">🎨 出图设置</div>'
     +'<div class="sc-prompt">'+escapeHtml(String(j.prompt||'').slice(0,160))+'</div>'
     +'<div class="sc-row"><span class="sc-label">比例</span>'
     +ratios.map(r=>'<button class="chip'+(r.id===r0?' on':'')+'" data-r="'+escapeHtml(r.id)+'" onclick="sizePick(this)">'+escapeHtml(r.label||r.id)+'</button>').join('')
     +'</div>'
-    +'<div class="sc-row"><span class="sc-label">长边</span>'
-    +longs.map(v=>'<button class="chip'+(v===long0?' on':'')+'" data-l="'+v+'" onclick="sizePick(this)">'+v+'</button>').join('')
+    +'<div class="sc-row"><span class="sc-label">尺寸</span>'
+    +'<span class="sc-selwrap">'+scSelHtml(r0,w0,h0,tiers)+'</span>'
     +'<span class="sc-out">实际尺寸 <b>'+w0+' × '+h0+'</b></span></div>'
     +'<div class="sc-foot"><button class="sc-go" onclick="sizeGo(this)">生成</button>'
-    +'<span class="hint">'+(j.wait||45)+' 秒不选就按 '+(j.exec||d).width+'×'+(j.exec||d).height+' 走</span></div>'
+    +'<span class="hint">'+(j.wait||45)+' 秒不选就按 '+ex.width+'×'+ex.height+' 走</span></div>'
     +'</div>';
 }
 window.sizePick=function(el){
   const card=el.closest('.sizecard');
-  if(!card)return;
-  if(el.dataset.r){
-    card.dataset.r=el.dataset.r;
-    card.querySelectorAll('[data-r]').forEach(x=>x.classList.toggle('on',x===el));
-  }else if(el.dataset.l){
-    card.dataset.long=el.dataset.l;
-    card.querySelectorAll('[data-l]').forEach(x=>x.classList.toggle('on',x===el));
+  if(!card||!el.dataset.r)return;
+  const ratio=el.dataset.r;
+  card.dataset.r=ratio;
+  card.querySelectorAll('[data-r]').forEach(x=>x.classList.toggle('on',x===el));
+  // 换比例时沿用当前长边，挑档位表里最接近的一档；没有档位就按比例硬算
+  const curLong=Math.max(+card.dataset.w||768, +card.dataset.h||768);
+  const list=scSizesFor(ratio, SC_TIERS);
+  let w,h;
+  if(list.length){
+    let best=list[0], diff=1e9;
+    list.forEach(o=>{ const d=Math.abs(Math.max(o.w,o.h)-curLong); if(d<diff){diff=d;best=o;} });
+    w=best.w; h=best.h;
+  }else{
+    const wh=calcSize(ratio, curLong, +card.dataset.min, +card.dataset.max, +card.dataset.step);
+    w=wh[0]; h=wh[1];
   }
-  const wh=calcSize(card.dataset.r,+card.dataset.long,+card.dataset.min,+card.dataset.max,+card.dataset.step);
-  card.dataset.w=wh[0]; card.dataset.h=wh[1];
+  card.dataset.w=w; card.dataset.h=h;
+  const wrap=card.querySelector('.sc-selwrap');
+  if(wrap)wrap.innerHTML=scSelHtml(ratio,w,h,SC_TIERS);
   const out=card.querySelector('.sc-out');
-  if(out)out.innerHTML='实际尺寸 <b>'+wh[0]+' × '+wh[1]+'</b>';
+  if(out)out.innerHTML='实际尺寸 <b>'+w+' × '+h+'</b>';
+};
+window.sizePickSel=function(el){
+  const card=el.closest('.sizecard');
+  if(!card)return;
+  const p=String(el.value||'').split('x').map(Number);
+  if(p.length!==2||!p[0]||!p[1])return;
+  card.dataset.w=p[0]; card.dataset.h=p[1];
+  const out=card.querySelector('.sc-out');
+  if(out)out.innerHTML='实际尺寸 <b>'+p[0]+' × '+p[1]+'</b>';
 };
 window.sizeGo=function(el){
   const card=el.closest('.sizecard');

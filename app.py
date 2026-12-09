@@ -1318,9 +1318,50 @@ _SIZE_OPTS_FALLBACK: dict[str, Any] = {
         {"id": "2:3", "label": "2:3 竖版"},
     ],
     "min": 512,
-    "max": 1280,
-    "step": 64,
+    "max": 2048,
+    "step": 16,
     "default": {"width": 768, "height": 768},
+    "tiers": [
+        {
+            "tier": 1024,
+            "label": "1024 档 · 约 100 万像素",
+            "sizes": [
+                {"ratio": "1:1", "width": 1024, "height": 1024},
+                {"ratio": "4:3", "width": 1152, "height": 864},
+                {"ratio": "3:4", "width": 864, "height": 1152},
+                {"ratio": "16:9", "width": 1280, "height": 720},
+                {"ratio": "9:16", "width": 720, "height": 1280},
+                {"ratio": "3:2", "width": 1248, "height": 832},
+                {"ratio": "2:3", "width": 832, "height": 1248},
+            ],
+        },
+        {
+            "tier": 1280,
+            "label": "1280 档 · 约 160 万像素",
+            "sizes": [
+                {"ratio": "1:1", "width": 1280, "height": 1280},
+                {"ratio": "4:3", "width": 1472, "height": 1104},
+                {"ratio": "3:4", "width": 1104, "height": 1472},
+                {"ratio": "16:9", "width": 1536, "height": 864},
+                {"ratio": "9:16", "width": 864, "height": 1536},
+                {"ratio": "3:2", "width": 1536, "height": 1024},
+                {"ratio": "2:3", "width": 1024, "height": 1536},
+            ],
+        },
+        {
+            "tier": 1536,
+            "label": "1536 档 · 约 240 万像素",
+            "sizes": [
+                {"ratio": "1:1", "width": 1536, "height": 1536},
+                {"ratio": "4:3", "width": 1728, "height": 1296},
+                {"ratio": "3:4", "width": 1296, "height": 1728},
+                {"ratio": "16:9", "width": 2048, "height": 1152},
+                {"ratio": "9:16", "width": 1152, "height": 2048},
+                {"ratio": "3:2", "width": 1872, "height": 1248},
+                {"ratio": "2:3", "width": 1248, "height": 1872},
+            ],
+        },
+    ],
 }
 
 
@@ -2078,7 +2119,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                 _w0 = _clamp_size(args.get("width"), _min, _max, _step)
                                 _h0 = _clamp_size(args.get("height"), _min, _max, _step)
                                 try:
-                                    yield f"data: {json.dumps({'type': 'size', 'id': _rid, 'tool': tname, 'prompt': str(args.get('prompt') or '')[:400], 'width': _w0, 'height': _h0, 'ratios': _opts.get('ratios') or [], 'min': _min, 'max': _max, 'step': _step, 'default': _dflt, 'exec': {'width': _w0, 'height': _h0}, 'wait': _SIZE_WAIT_TIMEOUT}, ensure_ascii=False)}\n\n"
+                                    yield f"data: {json.dumps({'type': 'size', 'id': _rid, 'tool': tname, 'prompt': str(args.get('prompt') or '')[:400], 'width': _w0, 'height': _h0, 'ratios': _opts.get('ratios') or [], 'tiers': _opts.get('tiers') or [], 'min': _min, 'max': _max, 'step': _step, 'default': _dflt, 'exec': {'width': _w0, 'height': _h0}, 'wait': _SIZE_WAIT_TIMEOUT}, ensure_ascii=False)}\n\n"
                                     _slot.event.wait(_SIZE_WAIT_TIMEOUT)
                                 finally:
                                     with _SIZE_LOCK:
