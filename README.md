@@ -1,4 +1,13 @@
+![PigHoush Chat Studio](web/banner.jpg)
+
 # PigHoush Chat Studio
+
+![Python](https://img.shields.io/badge/Python-3.13-3776AB)
+![License](https://img.shields.io/badge/License-MIT-3DA639)
+![Platform](https://img.shields.io/badge/Platform-Windows-0078D6)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.163-009688)
+![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF-1F2937)
+![Zero CDN](https://img.shields.io/badge/Frontend-Zero%20CDN-4B5563)
 
 本地运行的 AI 对话工作台：在自己的显卡上跑 GGUF 模型，聊天、看图、查知识库、
 调工具，也可以随时切到在线模型。
