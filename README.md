@@ -132,6 +132,51 @@ MCP（Model Context Protocol）是模型与外部工具之间的标准协议：
 
 这些工具别人复制不了，也是本项目与通用客户端的真正差异所在。
 
+### 随附示例：Z-Image 出图
+
+`mcp_servers/zimage_server.py` 是一个可以直接用的示例，把
+PigHoush Z-Image Studio 的 HTTP 接口包成四个工具，纯标准库，无第三方依赖。
+
+| 工具 | 作用 |
+|---|---|
+| `zimage_generate` | 文生图，返回图片绝对路径、尺寸、种子、耗时 |
+| `zimage_status` | 后端是否已加载、输出目录在哪 |
+| `zimage_history` | 最近生成记录，可挑图或复现 |
+| `zimage_unload` | 卸载后端释放显存（auto 模式下会先问你要不要执行） |
+
+配置：
+
+```json
+"mcp": {
+  "enabled": true,
+  "servers": [
+    {
+      "id": "zi",
+      "name": "Z-Image 出图",
+      "transport": "stdio",
+      "command": "C:\\Python313\\python.exe",
+      "args": ["mcp_servers/zimage_server.py"],
+      "env": { "ZIMAGE_BASE": "http://127.0.0.1:8813" },
+      "tool_prefix": "zi",
+      "confirm_mode": "auto",
+      "timeout": 600,
+      "enabled": true
+    }
+  ]
+}
+```
+
+两个值得注意的点：
+
+- **`timeout` 要放宽**。默认调用超时 90 秒，出图首次要加载模型，很容易超。
+  这里给 600 秒，按 server 单独生效。
+- **`zimage_unload` 会走确认**。工具名里出现 `unload` / `release` / `stop` / `abort`
+  会被判定为破坏性操作，即使 `confirm_mode` 是 `auto` 也要你点一下，
+  避免它在你别的任务还在跑的时候把显存抽走。
+
+照着这个文件改十几行就能接自己的工具：把 `_request` 指向你的服务，
+把 `TOOLS` 里的 schema 换成你的参数，`HANDLERS` 里实现对应函数即可。
+
 ## 工具调用可靠性层
 
 本地小模型调工具，失败大多集中在四种情形。这里逐条处理，而不是让它自己重试：
@@ -240,6 +285,7 @@ PigHoush Chat Studio/
 ├─ app.py            FastAPI 入口与路由、Agent 编排循环
 ├─ engine.py         本地推理引擎（llama.cpp）
 ├─ mcp_client.py     MCP 客户端（stdio + http + 工具注册）
+├─ mcp_servers/      随附的 MCP server 示例（zimage_server.py）
 ├─ tools.py          Agent 工具注册与分发
 ├─ rag_store.py      RAG 知识库存储与检索
 ├─ embedder.py       向量化封装

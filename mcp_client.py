@@ -46,6 +46,7 @@ _WRITE_HINTS = (
     "write", "delete", "remove", "move", "rename", "create", "edit", "patch",
     "exec", "run", "shell", "upload", "put", "mkdir", "rmdir", "kill",
     "apply", "commit", "install", "uninstall", "truncate", "append", "save",
+    "unload", "release", "stop", "abort",
 )
 
 
@@ -273,6 +274,11 @@ class McpServer:
         self.prefix = str(cfg.get("tool_prefix") or self.id).strip()
         self.transport_kind = str(cfg.get("transport") or "stdio").lower()
         self.confirm_mode = str(cfg.get("confirm_mode") or "auto").lower()
+        # 出图、渲染这类工具可能跑几分钟，允许按 server 单独放宽调用超时
+        try:
+            self.timeout = float(cfg.get("timeout") or CALL_TIMEOUT)
+        except (TypeError, ValueError):
+            self.timeout = CALL_TIMEOUT
         self.tools: list[dict] = []
         self.error = ""
         self.ready = False
@@ -306,9 +312,10 @@ class McpServer:
         self.tools = res.get("tools") or []
         return self.tools
 
-    def call_tool(self, name: str, arguments: dict, timeout: float = CALL_TIMEOUT) -> dict:
+    def call_tool(self, name: str, arguments: dict, timeout: Optional[float] = None) -> dict:
         return self.transport.request(
-            "tools/call", {"name": name, "arguments": arguments or {}}, timeout=timeout
+            "tools/call", {"name": name, "arguments": arguments or {}},
+            timeout=timeout if timeout is not None else self.timeout,
         )
 
     def close(self) -> None:
