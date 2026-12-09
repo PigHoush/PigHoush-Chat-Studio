@@ -1343,6 +1343,28 @@ def _tool_needs_size(name: str) -> bool:
     return name.rsplit("__", 1)[-1] in _SIZE_TOOLS
 
 
+def _safe_int(value: Any, fallback: int) -> int:
+    """模型可能把宽高写成 "16:9"、"1024px" 这类东西，转不动就退回默认值。
+
+    这里不能直接 int()：一抛 ValueError，整条 SSE 就断了。
+    """
+    try:
+        num = int(float(str(value).strip().lower().replace("px", "")))
+    except (TypeError, ValueError):
+        return fallback
+    return num if num > 0 else fallback
+
+
+def _clamp_size(value: Any, lo: int, hi: int, step: int) -> int:
+    """对齐到 step 并夹进 [lo, hi]。
+
+    模型自己算的尺寸经常越界：实测它会给 768×1344，而 Z-Image 的上限是 1280，
+    而且它的 width/height 本身不做范围校验，越界值会直接传下去。
+    """
+    num = int(round(_safe_int(value, lo) / max(1, step)) * max(1, step))
+    return max(lo, min(hi, num))
+
+
 def _size_options() -> dict[str, Any]:
     """优先问 Z-Image 要权威定义（5 分钟内复用），拿不到就用内置兜底。
 
@@ -1387,6 +1409,13 @@ async def api_agent_size(request: Request):
         return JSONResponse({"ok": False, "error": "尺寸不合法"}, status_code=400)
     if w <= 0 or h <= 0:
         return JSONResponse({"ok": False, "error": "尺寸不合法"}, status_code=400)
+    # 前端已经按同一套规则算过，这里再夹一次，防手改请求或规则漂移
+    _opts = _size_options()
+    _min = _safe_int(_opts.get("min"), 512)
+    _max = _safe_int(_opts.get("max"), 1280)
+    _step = _safe_int(_opts.get("step"), 64)
+    w = _clamp_size(w, _min, _max, _step)
+    h = _clamp_size(h, _min, _max, _step)
     with _SIZE_LOCK:
         item = _SIZE_WAIT.get(bid)
     if not item:
@@ -2041,16 +2070,27 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                     _SIZE_WAIT[_rid] = _slot
                                 _opts = _size_options()
                                 _dflt = _opts.get("default") or {"width": 768, "height": 768}
+                                _min = _safe_int(_opts.get("min"), 512)
+                                _max = _safe_int(_opts.get("max"), 1280)
+                                _step = _safe_int(_opts.get("step"), 64)
+                                # 模型的建议值只作初始值，先夹进合法范围再给前端看，
+                                # 免得卡片上摆着一个 Z-Image 根本接不了的尺寸
+                                _w0 = _clamp_size(args.get("width"), _min, _max, _step)
+                                _h0 = _clamp_size(args.get("height"), _min, _max, _step)
                                 try:
-                                    yield f"data: {json.dumps({'type': 'size', 'id': _rid, 'tool': tname, 'prompt': str(args.get('prompt') or '')[:400], 'width': int(args.get('width') or 0) or _dflt['width'], 'height': int(args.get('height') or 0) or _dflt['height'], 'ratios': _opts.get('ratios') or [], 'min': _opts.get('min') or 512, 'max': _opts.get('max') or 1280, 'step': _opts.get('step') or 64, 'default': _dflt, 'wait': _SIZE_WAIT_TIMEOUT}, ensure_ascii=False)}\n\n"
+                                    yield f"data: {json.dumps({'type': 'size', 'id': _rid, 'tool': tname, 'prompt': str(args.get('prompt') or '')[:400], 'width': _w0, 'height': _h0, 'ratios': _opts.get('ratios') or [], 'min': _min, 'max': _max, 'step': _step, 'default': _dflt, 'exec': {'width': _w0, 'height': _h0}, 'wait': _SIZE_WAIT_TIMEOUT}, ensure_ascii=False)}\n\n"
                                     _slot.event.wait(_SIZE_WAIT_TIMEOUT)
                                 finally:
                                     with _SIZE_LOCK:
                                         _SIZE_WAIT.pop(_rid, None)
+                                args = dict(args)
                                 if _slot.choice:
-                                    args = dict(args)
                                     args["width"] = _slot.choice["width"]
                                     args["height"] = _slot.choice["height"]
+                                else:
+                                    # 没选就按卡片上写的那个尺寸走，而不是模型原始值
+                                    args["width"] = _w0
+                                    args["height"] = _h0
 
                             need_confirm = tname in confirm_names
                             # 重资源工具执行前把对话模型让出显存：此刻提示词已经在
