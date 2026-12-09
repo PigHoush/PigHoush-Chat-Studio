@@ -1301,6 +1301,101 @@ _TOOL_IMAGE_NOTE = (
 )
 
 
+# ---------------------------------------------------------------- 出图尺寸
+# 执行前要先问一句"多大"的工具，按工具名后半段匹配（zi__zimage_generate → zimage_generate）
+_SIZE_TOOLS = ("zimage_generate",)
+_SIZE_WAIT_TIMEOUT = 45
+
+# Z-Image 的 /api/size-options 取不到时的兜底，内容与那边保持一致
+_SIZE_OPTS_FALLBACK: dict[str, Any] = {
+    "ratios": [
+        {"id": "1:1", "label": "1:1 方形"},
+        {"id": "4:3", "label": "4:3 横版"},
+        {"id": "3:4", "label": "3:4 竖版"},
+        {"id": "16:9", "label": "16:9 宽屏"},
+        {"id": "9:16", "label": "9:16 竖屏"},
+        {"id": "3:2", "label": "3:2 横版"},
+        {"id": "2:3", "label": "2:3 竖版"},
+    ],
+    "min": 512,
+    "max": 1280,
+    "step": 64,
+    "default": {"width": 768, "height": 768},
+}
+
+
+class _SizeWait:
+    """一次"等用户选尺寸"的挂起点。"""
+
+    __slots__ = ("event", "choice")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.choice: Optional[dict[str, int]] = None
+
+
+_SIZE_WAIT: dict[str, "_SizeWait"] = {}
+_SIZE_LOCK = threading.Lock()
+_SIZE_OPTS_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
+
+
+def _tool_needs_size(name: str) -> bool:
+    return name.rsplit("__", 1)[-1] in _SIZE_TOOLS
+
+
+def _size_options() -> dict[str, Any]:
+    """优先问 Z-Image 要权威定义（5 分钟内复用），拿不到就用内置兜底。
+
+    尺寸只认一个来源：Z-Image 的 /api/size-options。这里不另造一套，
+    否则两边的比例、档位、步长迟早对不上。
+    """
+    now = time.time()
+    cached = _SIZE_OPTS_CACHE.get("data")
+    if cached and now - float(_SIZE_OPTS_CACHE.get("ts") or 0) < 300:
+        return cached
+    base = (os.environ.get("ZIMAGE_BASE") or "http://127.0.0.1:8813").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}/api/size-options", timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("ratios"):
+            _SIZE_OPTS_CACHE["data"] = data
+            _SIZE_OPTS_CACHE["ts"] = now
+            return data
+    except Exception:
+        pass
+    return _SIZE_OPTS_FALLBACK
+
+
+@app.get("/api/size/options")
+def api_size_options():
+    return JSONResponse(_size_options())
+
+
+@app.post("/api/agent/size")
+async def api_agent_size(request: Request):
+    """前端选完尺寸回传，唤醒挂起的工具调用。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    body = body or {}
+    bid = str(body.get("id") or "")
+    try:
+        w = int(body.get("width") or 0)
+        h = int(body.get("height") or 0)
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "尺寸不合法"}, status_code=400)
+    if w <= 0 or h <= 0:
+        return JSONResponse({"ok": False, "error": "尺寸不合法"}, status_code=400)
+    with _SIZE_LOCK:
+        item = _SIZE_WAIT.get(bid)
+    if not item:
+        return JSONResponse({"ok": False, "error": "这次等待已失效"}, status_code=404)
+    item.choice = {"width": w, "height": h}
+    item.event.set()
+    return JSONResponse({"ok": True, "width": w, "height": h})
+
+
 def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
     """把 tool_call 的 arguments 解析成 dict，返回 (args, error)。
 
@@ -1936,6 +2031,26 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                 if isinstance(_v, str) and _v.strip():
                                     tool_fallback = _v.strip()
                                     break
+
+                            # 出图类工具：提示词已经写好，先让用户点比例和尺寸再执行。
+                            # 这里挂起等前端回传，超时按默认尺寸继续，不打断整条回答。
+                            if _tool_needs_size(tname):
+                                _rid = uuid.uuid4().hex
+                                _slot = _SizeWait()
+                                with _SIZE_LOCK:
+                                    _SIZE_WAIT[_rid] = _slot
+                                _opts = _size_options()
+                                _dflt = _opts.get("default") or {"width": 768, "height": 768}
+                                try:
+                                    yield f"data: {json.dumps({'type': 'size', 'id': _rid, 'tool': tname, 'prompt': str(args.get('prompt') or '')[:400], 'width': int(args.get('width') or 0) or _dflt['width'], 'height': int(args.get('height') or 0) or _dflt['height'], 'ratios': _opts.get('ratios') or [], 'min': _opts.get('min') or 512, 'max': _opts.get('max') or 1280, 'step': _opts.get('step') or 64, 'default': _dflt, 'wait': _SIZE_WAIT_TIMEOUT}, ensure_ascii=False)}\n\n"
+                                    _slot.event.wait(_SIZE_WAIT_TIMEOUT)
+                                finally:
+                                    with _SIZE_LOCK:
+                                        _SIZE_WAIT.pop(_rid, None)
+                                if _slot.choice:
+                                    args = dict(args)
+                                    args["width"] = _slot.choice["width"]
+                                    args["height"] = _slot.choice["height"]
 
                             need_confirm = tname in confirm_names
                             # 重资源工具执行前把对话模型让出显存：此刻提示词已经在
