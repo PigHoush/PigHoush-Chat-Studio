@@ -1258,6 +1258,40 @@ def _infer_tool_name(obj: dict[str, Any]) -> tuple[Optional[str], dict[str, Any]
 _BAD_CALL = "__bad_tool_call__"
 
 
+_IMG_URL_RE = re.compile(
+    r"https?://[^\s\"'<>|]+?\.(?:png|jpe?g|webp|gif|bmp)(?:\?[^\s\"'<>|]*)?", re.I
+)
+
+
+def _extract_image_urls(result: Any, limit: int = 8) -> list[str]:
+    """从工具返回值里挑出能直接在对话里显示的图片 URL。
+
+    工具普遍返回一段文本（"已生成 1 张…路径…"），所以这里是全文扫描而不是整串匹配。
+    只认 http(s)：页面本身是 http 打开的，浏览器不允许它去读 file:// 本地路径，
+    MCP server 想让图显示出来，就得在返回里带一个能访问的地址。
+    """
+    found: list[str] = []
+
+    def walk(v: Any) -> None:
+        if len(found) >= limit:
+            return
+        if isinstance(v, str):
+            for m in _IMG_URL_RE.findall(v):
+                if m not in found:
+                    found.append(m)
+                if len(found) >= limit:
+                    break
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x)
+
+    walk(result)
+    return found[:limit]
+
+
 def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
     """把 tool_call 的 arguments 解析成 dict，返回 (args, error)。
 
@@ -1671,6 +1705,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
             memory_context = "\n".join(f"· {h['content']}" for h in mem_hits)
 
     def sse_gen():
+        # 本轮产物图（出图工具返回的 URL）：要跟着 assistant 消息一起落盘，
+        # 否则刷新页面就没了
+        answer_images: list[str] = []
         try:
             # 本地离线模式：拦截云端模型调用，不发起任何外网请求
             if _is_local_mode() and (active_cfg.get("provider") or "local").lower() == "openai_compatible":
@@ -1772,7 +1809,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 _partial_state["ts"] = now_p
                 conv["messages"] = history + [
                     {"role": "user", "content": message, "images": images},
-                    {"role": "assistant", "content": part, "images": [], "partial": True},
+                    {"role": "assistant", "content": part, "images": list(answer_images), "partial": True},
                 ]
                 conv["updated_at"] = now_p
                 try:
@@ -1933,6 +1970,13 @@ async def chat_stream(req: Request) -> StreamingResponse:
 
                             _append_obs(tool_text)
 
+                            # 产物图直接下发给前端渲染，不指望模型把链接转述出来
+                            for _u in _extract_image_urls(result):
+                                if _u not in answer_images:
+                                    answer_images.append(_u)
+                            if answer_images:
+                                yield f"data: {json.dumps({'type': 'image', 'items': list(answer_images)}, ensure_ascii=False)}\n\n"
+
                             if need_confirm:
                                 yield f"data: {json.dumps({'type': 'confirm', 'tool': tname, 'arguments': args, 'path': result.get('path'), 'preview': result.get('preview'), 'exists': result.get('exists')}, ensure_ascii=False)}\n\n"
                             else:
@@ -2023,7 +2067,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
             # 落盘本轮
             now = time.time()
             history.append({"role": "user", "content": message, "images": images})
-            history.append({"role": "assistant", "content": answer, "images": []})
+            history.append({"role": "assistant", "content": answer, "images": answer_images})
             conv["messages"] = history
             conv["updated_at"] = now
             if not conv.get("title") or conv["title"] == "新对话":

@@ -21,6 +21,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -149,9 +150,12 @@ def tool_generate(args: dict) -> tuple[str, bool]:
                     messages.append(line[:200])
                     continue
                 if isinstance(obj, dict) and obj.get("image"):
+                    _fn = str(obj.get("fname") or "")
                     images.append({
-                        "path": _abs_path(output_dir, str(obj.get("fname") or "")),
-                        "fname": str(obj.get("fname") or ""),
+                        "path": _abs_path(output_dir, _fn),
+                        "fname": _fn,
+                        # 网关把 output 挂成 /output 静态目录，这个地址浏览器能直接开
+                        "url": f"{BASE}/output/{urllib.parse.quote(_fn)}",
                         "seed": obj.get("seed"),
                     })
                 elif isinstance(obj, dict) and obj.get("message"):
@@ -178,6 +182,9 @@ def tool_generate(args: dict) -> tuple[str, bool]:
     for i, it in enumerate(images, 1):
         seed_part = f"，seed {it['seed']}" if it.get("seed") is not None else ""
         lines.append(f"{i}. {it['path']}{seed_part}")
+        # 带上可访问地址：客户端据此在对话里直接把图显示出来，不必再开另一个页面
+        if it.get("url"):
+            lines.append(f"   图片地址：{it['url']}")
     if messages:
         lines.append("附加信息：" + "；".join(messages[-2:])[:300])
     return "\n".join(lines), False
