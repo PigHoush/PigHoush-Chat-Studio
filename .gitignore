@@ -41,3 +41,6 @@ Thumbs.db
 # ---- 运行时生成（每次启动会改写）----
 workspaces.json
 *.bak*
+
+# MCP server 子进程日志
+_mcp_logs/

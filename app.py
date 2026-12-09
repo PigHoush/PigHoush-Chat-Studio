@@ -42,6 +42,7 @@ import file_tools
 import memory_store
 import asr_store
 import draft_store
+import mcp_client
 
 CONV_DIR = BASE_DIR / "conversations"
 WS_PATH = BASE_DIR / "workspaces.json"
@@ -353,6 +354,13 @@ def _startup() -> None:
             engine.last_error = str(exc)
 
     threading.Thread(target=_load, daemon=True).start()
+
+    # MCP：按 config.json 的 mcp 段连接外部工具 server。
+    # 默认 mcp.enabled=false 时 register_manager 内部直接返回，不启动任何进程。
+    try:
+        mcp_client.register_manager(config.get("mcp") or {}, BASE_DIR)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[mcp] 启动失败：{exc}")
 
     if config.get("open_browser", True):
         def _open() -> None:
@@ -1242,6 +1250,39 @@ def _infer_tool_name(obj: dict[str, Any]) -> tuple[Optional[str], dict[str, Any]
     return None, obj
 
 
+# 伪工具名：模型把 <tool_call> 里的 JSON 写坏时用它占位，走一轮"格式纠正"而不是静默丢弃
+_BAD_CALL = "__bad_tool_call__"
+
+
+def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
+    """把 tool_call 的 arguments 解析成 dict，返回 (args, error)。
+
+    error 非空表示参数不可用，调用方必须放弃本轮执行。
+    以前解析失败会静默按空参数执行，遇到 write_file 这类工具等于拿默认值真去动文件，
+    所以这里改成严格模式，只容忍弱模型已知的几种写法。
+    """
+    if isinstance(raw, dict):
+        return raw, ""
+    text = (raw or "").strip() if isinstance(raw, str) else ""
+    if not text:
+        return {}, ""
+    try:
+        obj = json.loads(text)
+    except Exception as exc:  # noqa: BLE001
+        return {}, f"解析失败：{exc}"
+    if isinstance(obj, dict):
+        return obj, ""
+    if isinstance(obj, str):
+        # 被双重编码的 JSON 字符串，再解一层
+        try:
+            obj2 = json.loads(obj)
+            if isinstance(obj2, dict):
+                return obj2, ""
+        except Exception:
+            pass
+    return {}, "顶层不是 JSON 对象"
+
+
 def _extract_text_tool_calls(content: str) -> tuple[list[dict[str, Any]], str]:
     """兜底：本地模型常把工具调用写进文本 `<tool_call>{...}</tool_call>`，解析成伪 tool_calls。
 
@@ -1257,6 +1298,13 @@ def _extract_text_tool_calls(content: str) -> tuple[list[dict[str, Any]], str]:
         try:
             obj = json.loads(block)
         except Exception:
+            # 模型写坏了调用 JSON。不能静默 continue，否则它以为已经调用过、继续编答案。
+            # 变成一条伪调用，由编排循环回一条"格式不对，请重试"的观察消息。
+            calls.append({
+                "id": uuid.uuid4().hex[:8],
+                "type": "function",
+                "function": {"name": _BAD_CALL, "arguments": "{}"},
+            })
             continue
         if isinstance(obj, dict) and obj.get("name"):
             args = obj.get("arguments") or {}
@@ -1267,6 +1315,30 @@ def _extract_text_tool_calls(content: str) -> tuple[list[dict[str, Any]], str]:
                     "name": obj["name"],
                     "arguments": json.dumps(args, ensure_ascii=False),
                 },
+            })
+            continue
+        # 是合法 JSON 但没有 name：先按键反推工具名，反推不出来才当坏块提示重写
+        if isinstance(obj, dict):
+            # 形如 {"arguments": {...}} 的残缺调用，先剥掉外壳再反推
+            _inner = obj.get("arguments")
+            _probe = _inner if isinstance(_inner, dict) and len(obj) == 1 else obj
+            tname, targs = _infer_tool_name(_probe)
+        else:
+            tname, targs = "", {}
+        if tname:
+            calls.append({
+                "id": uuid.uuid4().hex[:8],
+                "type": "function",
+                "function": {
+                    "name": tname,
+                    "arguments": json.dumps(targs, ensure_ascii=False),
+                },
+            })
+        else:
+            calls.append({
+                "id": uuid.uuid4().hex[:8],
+                "type": "function",
+                "function": {"name": _BAD_CALL, "arguments": "{}"},
             })
     # 无标签块时，尝试把整段文本当作裸 JSON 解析（弱模型常省略标签与 name）
     if not calls:
@@ -1320,6 +1392,42 @@ def _local_tool_guidance(defs: list[dict[str, Any]]) -> str:
 @app.get("/api/agent/tools")
 def agent_tools() -> dict[str, Any]:
     return {"items": tools.list_tool_definitions()}
+
+
+@app.get("/api/mcp/status")
+def mcp_status() -> dict[str, Any]:
+    """MCP server 连接状态；未启用时返回空壳，前端据此决定是否显示入口。"""
+    mgr = mcp_client.get_manager()
+    if mgr is None:
+        return {
+            "enabled": False,
+            "started": False,
+            "loading": False,
+            "servers": [],
+            "server_count": 0,
+            "tool_total": 0,
+        }
+    return mgr.status()
+
+
+@app.post("/api/mcp/reload")
+async def mcp_reload() -> dict[str, Any]:
+    """重读 config.json 的 mcp 段并重连全部 server（改完配置不用重启主服务）。"""
+    mcp_cfg = config.get("mcp") or {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            fresh = json.load(f)
+        if isinstance(fresh, dict) and isinstance(fresh.get("mcp"), dict):
+            mcp_cfg = fresh["mcp"]
+            config["mcp"] = mcp_cfg
+    except Exception:
+        pass
+    mgr = mcp_client.get_manager()
+    if mgr is None:
+        mcp_client.register_manager(mcp_cfg, BASE_DIR)
+        return {"ok": True, "started": bool(mcp_cfg.get("enabled"))}
+    mgr.cfg = mcp_cfg
+    return mgr.reload(BASE_DIR)
 
 
 @app.post("/api/agent/run-tool")
@@ -1671,6 +1779,8 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 agent_ok = True
                 answer_parts: list[str] = []
                 tool_fallback = ""  # 工具参数里携带的可展示正文（如 write_file.content）
+                _last_call_key = ""  # 上一次的工具名+参数，用于识别原地打转
+                repeat_hits = 0
                 try:
                     for _ in range(3):
                         round_cols: list[str] = []
@@ -1708,10 +1818,55 @@ async def chat_stream(req: Request) -> StreamingResponse:
                             fn = tc.get("function") or {}
                             tname = fn.get("name", "")
                             raw_args = fn.get("arguments") or "{}"
-                            try:
-                                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                            except Exception:
-                                args = {}
+                            _tid = tc.get("id", "")
+
+                            def _append_obs(_text: str, _name: str = tname, _id: str = _tid) -> None:
+                                """把工具观察结果回灌进对话：云端走 tool 消息，本地走 user 观察。"""
+                                if is_cloud:
+                                    cur.append({
+                                        "role": "tool",
+                                        "tool_call_id": _id,
+                                        "name": _name,
+                                        "content": _text,
+                                    })
+                                else:
+                                    cur.append({
+                                        "role": "user",
+                                        "content": f"【工具 {_name} 返回】\n{_text}",
+                                    })
+
+                            # 模型写坏的调用块：回一条格式纠正，不执行、也不猜参数
+                            if tname == _BAD_CALL:
+                                _append_obs(
+                                    "上一轮的调用块不是合法 JSON，已忽略。请严格按 "
+                                    '<tool_call>{"name": "工具名", "arguments": {"参数": "值"}}</tool_call>'
+                                    " 重新输出。"
+                                )
+                                continue
+
+                            # 参数必须是合法 JSON 对象；解析失败不能按空参执行
+                            args, arg_err = _parse_tool_args(raw_args)
+                            if arg_err:
+                                _append_obs(
+                                    f"工具参数不可用（{arg_err}），本轮未执行。"
+                                    "请重新输出调用，arguments 必须是单个合法 JSON 对象。"
+                                )
+                                continue
+
+                            # 原地打转检测：同样的工具+参数连续第 2 次出现就不再执行
+                            call_key = tname + "|" + json.dumps(args, ensure_ascii=False, sort_keys=True)
+                            if call_key == _last_call_key:
+                                repeat_hits += 1
+                            else:
+                                _last_call_key = call_key
+                                repeat_hits = 0
+                            if repeat_hits >= 2:
+                                _append_obs(
+                                    "检测到重复调用：同样的工具与参数已连续执行多次，结果不会变化。"
+                                    "请停止调用工具，直接依据已有结果回答用户。"
+                                )
+                                continue
+
                             # 记录工具参数里携带的正文（write_file.content / text / prompt 等），
                             # 模型常把要回答用户的内容塞进工具参数，收尾可见文本为空时据此回填。
                             for _k in ("content", "text", "prompt", "query"):
@@ -1719,41 +1874,48 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                 if isinstance(_v, str) and _v.strip():
                                     tool_fallback = _v.strip()
                                     break
+
                             need_confirm = tname in confirm_names
+                            result: dict[str, Any] = {}
                             try:
                                 result = tools.execute_tool(
                                     tname, args, ws_id, confirmed=not need_confirm
                                 )
                                 tool_text = json.dumps(result, ensure_ascii=False)
+                            except KeyError:
+                                # 工具名不存在：把可用清单一并给模型，避免它反复猜名字
+                                _names = "、".join(d.get("name", "") for d in tool_defs_raw[:24])
+                                tool_text = (
+                                    f"工具 {tname} 不存在。可用工具：{_names}。"
+                                    "请从中选一个重新调用，或直接回答用户。"
+                                )
                             except Exception as exc:  # noqa: BLE001
-                                result = {}
                                 if tname in _WEB_TOOLS:
                                     # 联网不可用/无结果：静默回退本地资料，不把错误抛给整段编排
                                     tool_text = "联网搜索不可用或未返回结果；请依据已有知识库和本地资料回答，不要编造外部信息。"
                                 else:
                                     tool_text = f"工具执行失败：{exc}"
-                            if is_cloud:
-                                cur.append({
-                                    "role": "tool",
-                                    "tool_call_id": tc.get("id", ""),
-                                    "name": tname,
-                                    "content": tool_text,
-                                })
-                            else:
-                                # 本地：工具结果作为 user 观察消息回灌
-                                cur.append({
-                                    "role": "user",
-                                    "content": f"【工具 {tname} 返回】\n{tool_text}",
-                                })
+
+                            # 外部 MCP 工具可能返回很长正文，截断避免撑爆上下文
+                            if len(tool_text) > 12000:
+                                tool_text = tool_text[:12000] + "\n…（工具输出过长，已截断）"
+
+                            _append_obs(tool_text)
+
                             if need_confirm:
                                 yield f"data: {json.dumps({'type': 'confirm', 'tool': tname, 'arguments': args, 'path': result.get('path'), 'preview': result.get('preview'), 'exists': result.get('exists')}, ensure_ascii=False)}\n\n"
                             else:
                                 yield f"data: {json.dumps({'type': 'tool', 'tool': tname, 'arguments': args}, ensure_ascii=False)}\n\n"
                     else:
-                        # 轮次用尽，再取一次最终回答（同样流式下发）
+                        # 轮次用尽：先明确告知，再撤掉工具强制输出正文；
+                        # 否则模型可能继续发工具调用，收尾拿不到可见回答。
+                        cur.append({
+                            "role": "user",
+                            "content": "【系统】工具调用轮次已用完，请直接基于以上信息回答用户，不要再调用工具。",
+                        })
                         final_cols: list[str] = []
                         final_msg: dict[str, Any] = {}
-                        for _kind, _payload in engine.complete_stream(cur, settings, tool_defs):
+                        for _kind, _payload in engine.complete_stream(cur, settings, []):
                             if _kind == "delta":
                                 final_cols.append(_payload)
                                 _persist_partial(final_cols)

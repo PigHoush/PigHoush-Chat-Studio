@@ -41,6 +41,11 @@ def register_mcp_tool(name: str, definition: dict[str, Any], handler: Callable) 
     _MCP_TOOLS[name] = {"definition": definition, "handler": handler}
 
 
+def clear_mcp_tools() -> None:
+    """清空全部外部 MCP 工具；重载 server 配置时先调用，避免旧工具残留。"""
+    _MCP_TOOLS.clear()
+
+
 def list_tool_definitions() -> list[dict[str, Any]]:
     return [v["definition"] for v in _REGISTRY.values()] + [
         v["definition"] for v in _MCP_TOOLS.values()

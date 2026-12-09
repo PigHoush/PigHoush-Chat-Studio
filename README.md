@@ -7,12 +7,17 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.163-009688)
 ![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF-1F2937)
+![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20http-6E56CF)
 ![Zero CDN](https://img.shields.io/badge/Frontend-Zero%20CDN-4B5563)
 
-本地运行的 AI 对话工作台：在自己的显卡上跑 GGUF 模型，聊天、看图、查知识库、
-调工具，也可以随时切到在线模型。
+**给创作者用的本地 AI 工作台，而不是又一个聊天客户端。**
 
-不依赖 ComfyUI，不绑定固定盘符，整个目录可以直接搬到另一台机器继续用。
+你机器上大概已经有一堆只在本地跑的创作工具：出图的、剪片的、排分镜的、
+生成视频的。它们各自都有界面，但没有一个地方能让你用一句话把它们串起来。
+
+这个项目就是那个地方。本地 GGUF 模型在你的显卡上思考，通过 MCP 把指令派发给这些工具，
+结果回到同一段对话里。模型不需要多大——**能不能调对工具，取决于调度层做得够不够稳，
+而不是参数量。**
 
 > **官方仓库**：`https://github.com/PigHoush/PigHoush-Chat-Studio`
 >
@@ -21,19 +26,132 @@
 
 ---
 
+## 为什么不直接用现成的客户端
+
+大多数桌面 AI 客户端默认使用者是开发者：给你一个填 API Key 的框，剩下的自己想办法。
+创作者要的不是这个，而是"我说要什么，工具就动起来"。
+
+所以这里做了两件别处不常见的事：
+
+- **MCP 客户端**：社区维护的 MCP server 直接接进来就能用，不用自己写工具
+- **工具调用可靠性层**：本地小模型调工具最容易出的四类错，逐条堵掉
+
+第二件才是关键。一个 9B 模型调工具失败，八成不是它笨，是调度层把它的错误悄悄吞了。
+
 ## 功能
 
+- **Agent 工具调用** —— 模型可主动调用本地工具与 MCP 工具，思考过程可见
+- **MCP 客户端** —— 支持 stdio 与 http 两种传输，多 server 并存
 - **文字对话** —— 流式输出，多轮上下文，长对话按 token 预算自动裁剪历史
 - **看图理解** —— 接入 VL 多模态模型，直接丢图片提问
 - **多模型档案** —— 本地 GGUF 与在线 API 混排，一键切换，随时卸载显存
 - **知识库 RAG** —— 导入文档、切块向量化，回答时检索引用
-- **Agent 工具调用** —— 模型可主动调用本地工具，思考过程可见
 - **离线实用工具** —— 不依赖模型也能用的文本与表格处理
 - **多工作区** —— 不同项目分开存会话与文件，互不干扰
-- **会话记录** —— 自动落盘，可回看、可引用历史消息继续追问
 - **硬件监控** —— 顶栏实时显示 CPU / GPU / 显存 / 内存
-- **皮肤切换** —— 深色与浅色两套主题
 - **零外链** —— 前端单文件内联，不请求任何 CDN，断网可用（在线模型除外）
+
+## MCP 客户端
+
+MCP（Model Context Protocol）是模型与外部工具之间的标准协议：
+一行一条 JSON-RPC，客户端负责握手、列出工具、转发调用。
+
+本项目的实现（`mcp_client.py`）不依赖官方 `mcp` SDK，只用 `httpx` 与标准库：
+
+| 能力 | 说明 |
+|---|---|
+| 传输 | `stdio`（子进程，逐行 JSON）、`http`（含 SSE 响应与 `Mcp-Session-Id`） |
+| 协议版本 | `2025-06-18` |
+| 多 server | 并存，工具统一注册进模型可见的工具列表 |
+| 命名空间 | 工具名自动加前缀 `<tool_prefix>__<原名>`，避免重名 |
+| 写操作确认 | `confirm_mode` 控制是否需要用户点确认后才执行 |
+| 热重载 | 改完配置调 `POST /api/mcp/reload`，不用重启服务 |
+
+### 配置
+
+`config.json` 里加 `mcp` 段（默认 `enabled: false`）：
+
+```json
+{
+  "mcp": {
+    "enabled": true,
+    "servers": [
+      {
+        "id": "fs",
+        "name": "本地文件",
+        "transport": "stdio",
+        "command": "C:\\Python313\\python.exe",
+        "args": ["C:\\mcp\\fs_server.py"],
+        "env": {},
+        "tool_prefix": "fs",
+        "confirm_mode": "auto",
+        "enabled": true
+      },
+      {
+        "id": "draw",
+        "name": "出图服务",
+        "transport": "http",
+        "url": "http://127.0.0.1:9000/mcp",
+        "headers": { "Authorization": "Bearer <token>" },
+        "tool_prefix": "draw",
+        "confirm_mode": "always",
+        "enabled": true
+      }
+    ]
+  }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 唯一标识，也是日志文件名 |
+| `name` | 界面显示名 |
+| `transport` | `stdio` 或 `http` |
+| `command` / `args` / `env` | stdio 专用。Windows 上 `.cmd` / `.bat` 会自动经 `cmd.exe /c` 调起 |
+| `url` / `headers` | http 专用 |
+| `tool_prefix` | 工具名前缀，建议短且唯一 |
+| `confirm_mode` | `auto`（按工具名关键词猜）/ `always` / `never` |
+| `enabled` | 单个 server 开关 |
+
+> **stdio 的坑**：子进程的 stdout 是协议通道，日志必须走 stderr。
+> 本实现把 stderr 重定向到 `_mcp_logs/<id>.log`，并在 Windows 上用
+> `CREATE_NO_WINDOW` 避免每次调用闪黑窗。
+
+### 接口
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| `GET` | `/api/mcp/status` | 已连 server 数、工具总数、是否就绪 |
+| `POST` | `/api/mcp/reload` | 重读配置并重连 |
+
+### 把创作工具接进来
+
+这是本项目的实际用法：给出图的、剪片的、排分镜的、生成视频的工具
+各写一个薄薄的 MCP server（stdin 读 JSON、stdout 回 JSON），
+接进来之后模型就能在同一段对话里"先出图、再剪片、最后配音"。
+
+这些工具别人复制不了，也是本项目与通用客户端的真正差异所在。
+
+## 工具调用可靠性层
+
+本地小模型调工具，失败大多集中在四种情形。这里逐条处理，而不是让它自己重试：
+
+| 问题 | 原来的后果 | 现在的处理 |
+|---|---|---|
+| **参数 JSON 写坏**（尾逗号、少引号） | 按空参执行，`write_file` 可能真去写文件 | 拒绝执行，把解析错误回给模型要求重写 |
+| **调用块本身不是 JSON** | 静默丢弃，模型以为调过了，继续编答案 | 标记为坏块，回一条格式说明强制重写 |
+| **工具名不存在** | 模型反复猜名字，浪费轮次 | 回一条"工具 X 不存在"并附可用工具清单 |
+| **相同调用重复发起** | 同一个工具连调多次，卡死或重复写盘 | 第 2 次命中即熔断，要求停止调用 |
+
+另外两条：
+
+- **参数外壳剥离**：模型常写成 `{"arguments": {...}}` 却漏掉 `name`，
+  会先剥壳再按键反推工具名，而不是直接放弃
+- **轮次用尽强制收尾**：3 轮工具调用用完后注入系统提示并撤掉 `tools`，
+  保证一定有可见回答，而不是最后一张空卡片
+
+参数解析与调用块解析各有边界用例单测（9 组 + 5 组），覆盖尾逗号、顶层非对象、
+双层编码、残缺外壳、纯文本等情况。
 
 ## 环境要求
 
@@ -42,7 +160,7 @@
 | 系统 | Windows 10 / 11（当前版本仅在此验证） |
 | Python | 3.13（开发与验证版本 3.13.11） |
 | 显卡 | NVIDIA GPU，建议 12 GB 显存以上；纯 CPU 可跑但很慢 |
-| 依赖 | 见 `requirements.txt` |
+| 依赖 | 见 `requirements.txt`（MCP 客户端无新增依赖） |
 
 ## 快速开始
 
@@ -86,7 +204,7 @@ python app.py
 ## 配置
 
 配置文件为 `config.json`，**首次启动自动生成，并已被 `.gitignore` 排除**。
-端口、模型目录、API Key 等都在里面。
+端口、模型目录、API Key、MCP server 都在里面。
 
 常用环境变量：
 
@@ -108,12 +226,20 @@ v0.4.0 起支持 OpenAI 兼容接口：
 - 已保存的 Key 可在弹窗里勾选「清除已保存密钥」
 - 离线模式与在线调用互斥，切回网络后才能访问外网
 
+## 绿色便携
+
+顺手做到的，不是设计目标：不绑定固定盘符、不写注册表、不依赖 ComfyUI 的安装位置。
+整个目录搬到另一台机器，改一下 `config.json` 里的模型路径就能继续用。
+
+需要的话，把 `python\` 运行时一起拷进目录，就是一个自包含的绿色包。
+
 ## 目录结构
 
 ```
 PigHoush Chat Studio/
-├─ app.py            FastAPI 入口与路由
+├─ app.py            FastAPI 入口与路由、Agent 编排循环
 ├─ engine.py         本地推理引擎（llama.cpp）
+├─ mcp_client.py     MCP 客户端（stdio + http + 工具注册）
 ├─ tools.py          Agent 工具注册与分发
 ├─ rag_store.py      RAG 知识库存储与检索
 ├─ embedder.py       向量化封装
@@ -125,6 +251,7 @@ PigHoush Chat Studio/
 ├─ web/              前端（单文件内联）
 ├─ models/           模型权重（不入库）
 ├─ conversations/    会话记录（不入库）
+├─ _mcp_logs/        MCP server 的 stderr 日志（不入库）
 ├─ config.json       本地配置（不入库，含密钥）
 └─ 说明书.md         完整使用说明
 ```
