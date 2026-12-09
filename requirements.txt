@@ -11,9 +11,21 @@
 #      set CMAKE_ARGS=-DGGML_CUDA=on
 #      pip install llama-cpp-python --no-cache-dir --force-reinstall
 #
+# 3) torchaudio 仅语音链路可能用到。2.9 以后 torchaudio 移除了内置解码后端，
+#    load() 改为依赖 torchcodec；本项目的语音转写走标准库 wave 解码，不依赖它。
+#    若确实要调 torchaudio.load()，请额外安装 torchcodec，并把 torchaudio
+#    版本对齐到与 torch 同一代（例如 torch 2.11 + torchaudio 2.11）。
+#
+# 4) llama-cpp-python 0.4.6 声明要求 numpy<=2.3.2。本机实测 2.3.5 可正常加载推理，
+#    但若装完出现 numpy ABI 相关报错，把 numpy 降到 2.3.2 即可。
+#
+# 5) python-multipart 是 FastAPI 处理 UploadFile/File() 的硬依赖，缺失时
+#    应用在导入阶段就会抛错、根本起不来，不要删。
+#
 # 其余依赖可直接 pip install -r requirements.txt 安装。
 
 fastapi==0.163.2
+python-multipart==0.0.34
 uvicorn==0.54.0
 httpx==0.28.1
 requests==2.32.5
