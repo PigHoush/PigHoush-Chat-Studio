@@ -111,6 +111,8 @@ MCP（Model Context Protocol）是模型与外部工具之间的标准协议：
 | `url` / `headers` | http 专用 |
 | `tool_prefix` | 工具名前缀，建议短且唯一 |
 | `confirm_mode` | `auto`（按工具名关键词猜）/ `always` / `never` |
+| `timeout` | 单 server 调用超时（秒），出图/渲染这类要放宽，默认 90 |
+| `release_chat` | 执行前是否让本地对话模型退出显存：不填=不让位，`true`=全部工具让位，`["工具名"]`=只让指定工具让位 |
 | `enabled` | 单个 server 开关 |
 
 > **stdio 的坑**：子进程的 stdout 是协议通道，日志必须走 stderr。
@@ -160,6 +162,7 @@ PigHoush Z-Image Studio 的 HTTP 接口包成四个工具，纯标准库，无�
       "tool_prefix": "zi",
       "confirm_mode": "auto",
       "timeout": 600,
+      "release_chat": ["zimage_generate"],
       "enabled": true
     }
   ]
@@ -173,6 +176,10 @@ PigHoush Z-Image Studio 的 HTTP 接口包成四个工具，纯标准库，无�
 - **`zimage_unload` 会走确认**。工具名里出现 `unload` / `release` / `stop` / `abort`
   会被判定为破坏性操作，即使 `confirm_mode` 是 `auto` 也要你点一下，
   避免它在你别的任务还在跑的时候把显存抽走。
+- **`release_chat` 让本地对话模型先让位**。本地 9B 常驻约 8.2GB，出图要 16GB 以上，
+  两边一起占，32GB 卡只剩 4–5GB 余量。配成 `["zimage_generate"]` 后，模型把提示词
+  写完、真正调出图之前会先把对话模型卸出显存，下一轮对话再自动加载回来；
+  `status` / `history` 这种只读工具不受影响。
 
 照着这个文件改十几行就能接自己的工具：把 `_request` 指向你的服务，
 把 `TOOLS` 里的 schema 换成你的参数，`HANDLERS` 里实现对应函数即可。

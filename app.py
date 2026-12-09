@@ -337,6 +337,10 @@ def read_stats() -> dict[str, Any]:
 
 # ---------- 应用 ----------
 app = FastAPI(title="PigHoush Chat Studio")
+
+# 出图/渲染这类重资源工具执行期间持有；持锁意味着对话模型已被让出显存，
+# 此时新的对话请求直接回提示，避免两边同时加载把显存吃穿。
+_HEAVY_BUSY = threading.Lock()
 app.mount("/web", StaticFiles(directory=WEB_DIR), name="web")
 
 
@@ -1673,6 +1677,11 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 yield f"data: {json.dumps({'type': 'error', 'error': '当前为本地离线模式，已禁止调用云端模型；请先切回在线模式或选用本地模型。'}, ensure_ascii=False)}\n\n"
                 return
 
+            # 生成任务还在跑：对话模型已让出显存，这时再加载会两边一起 OOM
+            if _HEAVY_BUSY.locked():
+                yield f"data: {json.dumps({'type': 'error', 'error': '正在执行占用显存的生成任务（对话模型已让出显存），请等它完成后再发消息。'}, ensure_ascii=False)}\n\n"
+                return
+
             # 确保模型已加载（预加载未完成时在此阻塞等待）
             if not engine.is_loaded():
                 engine.load(_active_model_cfg())
@@ -1783,6 +1792,11 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 repeat_hits = 0
                 try:
                     for _ in range(3):
+                        # 上一轮若为重资源工具让过显存（出图前卸载了对话模型），
+                        # 这里把它拉回来；没卸载过时 is_loaded() 为真，直接跳过。
+                        if not is_cloud and not engine.is_loaded():
+                            yield f"data: {json.dumps({'type': 'tool', 'tool': '正在重新加载对话模型（上一轮为出图让出过显存）'}, ensure_ascii=False)}\n\n"
+                            engine.load(_active_model_cfg())
                         round_cols: list[str] = []
                         msg: dict[str, Any] = {}
                         for _kind, _payload in engine.complete_stream(cur, settings, tool_defs):
@@ -1876,6 +1890,19 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                     break
 
                             need_confirm = tname in confirm_names
+                            # 重资源工具执行前把对话模型让出显存：此刻提示词已经在
+                            # arguments 里、本轮对话的活干完了，是唯一安全的卸载时机。
+                            # 下一轮生成开头的 is_loaded 检查会把它拉回来。
+                            _note = ""
+                            _heavy = False
+                            if (not need_confirm and not is_cloud
+                                    and mcp_client.should_release_chat(tname)):
+                                # 上锁：生成期间别的对话请求会被挡在门外，
+                                # 避免两边同时吃显存直接 OOM
+                                _heavy = _HEAVY_BUSY.acquire(blocking=False)
+                                if _heavy and engine.is_loaded():
+                                    engine.unload()
+                                    _note = "（已释放对话模型，腾显存给生成）"
                             result: dict[str, Any] = {}
                             try:
                                 result = tools.execute_tool(
@@ -1895,6 +1922,10 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                     tool_text = "联网搜索不可用或未返回结果；请依据已有知识库和本地资料回答，不要编造外部信息。"
                                 else:
                                     tool_text = f"工具执行失败：{exc}"
+                            finally:
+                                # 无论成功、超时还是异常，都要放锁，不然对话会被永久挡住
+                                if _heavy:
+                                    _HEAVY_BUSY.release()
 
                             # 外部 MCP 工具可能返回很长正文，截断避免撑爆上下文
                             if len(tool_text) > 12000:
@@ -1905,7 +1936,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
                             if need_confirm:
                                 yield f"data: {json.dumps({'type': 'confirm', 'tool': tname, 'arguments': args, 'path': result.get('path'), 'preview': result.get('preview'), 'exists': result.get('exists')}, ensure_ascii=False)}\n\n"
                             else:
-                                yield f"data: {json.dumps({'type': 'tool', 'tool': tname, 'arguments': args}, ensure_ascii=False)}\n\n"
+                                yield f"data: {json.dumps({'type': 'tool', 'tool': tname + _note, 'arguments': args}, ensure_ascii=False)}\n\n"
                     else:
                         # 轮次用尽：先明确告知，再撤掉工具强制输出正文；
                         # 否则模型可能继续发工具调用，收尾拿不到可见回答。
