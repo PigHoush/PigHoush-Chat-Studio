@@ -1893,7 +1893,6 @@ async def chat_stream(req: Request) -> StreamingResponse:
                             # 重资源工具执行前把对话模型让出显存：此刻提示词已经在
                             # arguments 里、本轮对话的活干完了，是唯一安全的卸载时机。
                             # 下一轮生成开头的 is_loaded 检查会把它拉回来。
-                            _note = ""
                             _heavy = False
                             if (not need_confirm and not is_cloud
                                     and mcp_client.should_release_chat(tname)):
@@ -1902,7 +1901,8 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                 _heavy = _HEAVY_BUSY.acquire(blocking=False)
                                 if _heavy and engine.is_loaded():
                                     engine.unload()
-                                    _note = "（已释放对话模型，腾显存给生成）"
+                                    # 当场告知：出图要跑几十秒，等工具返回再提示就晚了
+                                    yield f"data: {json.dumps({'type': 'tool', 'tool': tname + '：已释放对话模型，正在生成…'}, ensure_ascii=False)}\n\n"
                             result: dict[str, Any] = {}
                             try:
                                 result = tools.execute_tool(
@@ -1936,7 +1936,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
                             if need_confirm:
                                 yield f"data: {json.dumps({'type': 'confirm', 'tool': tname, 'arguments': args, 'path': result.get('path'), 'preview': result.get('preview'), 'exists': result.get('exists')}, ensure_ascii=False)}\n\n"
                             else:
-                                yield f"data: {json.dumps({'type': 'tool', 'tool': tname + _note, 'arguments': args}, ensure_ascii=False)}\n\n"
+                                yield f"data: {json.dumps({'type': 'tool', 'tool': tname, 'arguments': args}, ensure_ascii=False)}\n\n"
                     else:
                         # 轮次用尽：先明确告知，再撤掉工具强制输出正文；
                         # 否则模型可能继续发工具调用，收尾拿不到可见回答。
