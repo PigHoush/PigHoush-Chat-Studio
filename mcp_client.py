@@ -37,7 +37,7 @@ except Exception:  # pragma: no cover - httpx 缺失时只影响 http 模式
 import tools
 
 PROTOCOL_VERSION = "2025-06-18"
-CLIENT_INFO = {"name": "pighoush-chat-studio", "version": "0.5.0"}
+CLIENT_INFO = {"name": "pighoush-chat-studio", "version": "0.5.2"}
 CONNECT_TIMEOUT = 15.0
 CALL_TIMEOUT = 90.0
 
@@ -264,6 +264,22 @@ class _HttpTransport:
 
 # ---------------------------------------------------------------- 单个 server
 
+def _parse_release_chat(value: Any) -> Optional[set[str]]:
+    """归一 release_chat 配置。
+
+    None     = 该 server 的全部工具执行前都让位（一般不要这么配）
+    set()    = 不让位
+    {名字}   = 只有这几把工具执行前让位（推荐，例如只让 zimage_generate）
+    """
+    if value is True:
+        return None
+    if isinstance(value, str) and value.strip():
+        return {value.strip()}
+    if isinstance(value, (list, tuple, set)):
+        return {str(v).strip() for v in value if str(v).strip()}
+    return set()
+
+
 class McpServer:
     """一个 MCP server 的连接与调用。"""
 
@@ -274,6 +290,8 @@ class McpServer:
         self.prefix = str(cfg.get("tool_prefix") or self.id).strip()
         self.transport_kind = str(cfg.get("transport") or "stdio").lower()
         self.confirm_mode = str(cfg.get("confirm_mode") or "auto").lower()
+        # 出图、渲染这类要吃满显存的 server：执行其工具前可让对话模型先退出显存
+        self.release_chat = _parse_release_chat(cfg.get("release_chat"))
         # 出图、渲染这类工具可能跑几分钟，允许按 server 单独放宽调用超时
         try:
             self.timeout = float(cfg.get("timeout") or CALL_TIMEOUT)
@@ -403,6 +421,8 @@ class McpManager:
         self.loaded_at = 0.0
         self.last_error = ""
         self._lock = threading.Lock()
+        # 声明了 release_chat 的 server 下所有工具全名，执行前需让出显存
+        self._release_tools: set[str] = set()
 
     # ---- 启动
     def start_async(self, base_dir: Path) -> None:
@@ -448,6 +468,8 @@ class McpManager:
             if not raw:
                 continue
             full = f"{server.prefix}__{raw}" if server.prefix else raw
+            if server.release_chat is None or raw in (server.release_chat or ()):
+                self._release_tools.add(full)
             schema = item.get("inputSchema") or {"type": "object", "properties": {}}
             need_confirm = _needs_confirm(raw, server.confirm_mode)
             definition = {
@@ -458,6 +480,15 @@ class McpManager:
                 "mcp": {"server": server.id, "tool": raw},
             }
             tools.register_mcp_tool(full, definition, _make_handler(server, raw, full, need_confirm))
+
+    # ---- 显存让位
+    def should_release_chat(self, tool_name: str) -> bool:
+        """该工具执行前是否需要把对话模型请出显存。
+
+        由 server 配置的 release_chat 决定：出图、渲染这类独占显存的工具打开，
+        普通查询类工具保持关闭，避免每调一次都要重载 6GB 权重。
+        """
+        return tool_name in self._release_tools
 
     # ---- 状态
     def status(self) -> dict[str, Any]:
@@ -496,6 +527,7 @@ class McpManager:
                     pass
             self.servers.clear()
             tools.clear_mcp_tools()
+            self._release_tools.clear()
             self.started = False
             self.loading = False
         self.start_async(base_dir)
@@ -507,6 +539,15 @@ _MANAGER: Optional[McpManager] = None
 
 def get_manager() -> Optional[McpManager]:
     return _MANAGER
+
+
+def should_release_chat(tool_name: str) -> bool:
+    """模块级便捷入口：该工具执行前是否要让出显存。
+
+    未启用 MCP 或还没连上时恒为 False，调用方无需判空。
+    """
+    mgr = get_manager()
+    return bool(mgr and mgr.should_release_chat(tool_name))
 
 
 def register_manager(cfg: dict, base_dir: Path) -> McpManager:
