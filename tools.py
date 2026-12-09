@@ -1,0 +1,170 @@
+# -*- coding: utf-8 -*-
+"""PigHoush Chat Studio —— Agent 工具注册表与执行分发。
+
+- 内置工具：知识库检索（search_knowledge）。
+- 预留 MCP 扩展点：外部 MCP server 提供的工具可经 register_mcp_tool 挂载，
+  执行入口与内置工具统一走 execute_tool。
+- 工具定义采用 OpenAI function calling 结构，便于后续对接支持 tools 参数的模型。
+"""
+from typing import Any, Callable, Optional
+
+import rag_store
+import web_search
+import file_tools
+
+# name -> {"definition": dict, "handler": Callable}
+_REGISTRY: dict[str, dict] = {}
+# MCP 外部工具预留区
+_MCP_TOOLS: dict[str, dict] = {}
+
+
+def register_tool(
+    name: str,
+    description: str,
+    parameters: dict[str, Any],
+    handler: Callable[..., Any],
+    needs_confirm: bool = False,
+) -> None:
+    _REGISTRY[name] = {
+        "definition": {
+            "name": name,
+            "description": description,
+            "parameters": parameters,
+            "needs_confirm": needs_confirm,
+        },
+        "handler": handler,
+    }
+
+
+def register_mcp_tool(name: str, definition: dict[str, Any], handler: Callable) -> None:
+    """MCP 扩展点：挂载外部 MCP server 提供的工具。"""
+    _MCP_TOOLS[name] = {"definition": definition, "handler": handler}
+
+
+def list_tool_definitions() -> list[dict[str, Any]]:
+    return [v["definition"] for v in _REGISTRY.values()] + [
+        v["definition"] for v in _MCP_TOOLS.values()
+    ]
+
+
+def list_openai_tools() -> list[dict[str, Any]]:
+    """包装成 OpenAI / llama.cpp 通用的 tools 外层结构。"""
+    return [{"type": "function", "function": d} for d in list_tool_definitions()]
+
+
+def execute_tool(
+    name: str,
+    arguments: dict[str, Any],
+    workspace_id: Optional[str] = None,
+    confirmed: bool = False,
+) -> Any:
+    if name in _REGISTRY:
+        return _REGISTRY[name]["handler"](arguments or {}, workspace_id, confirmed)
+    if name in _MCP_TOOLS:
+        return _MCP_TOOLS[name]["handler"](arguments or {}, workspace_id, confirmed)
+    raise KeyError(f"未知工具: {name}")
+
+
+# ---------- 内置工具：知识库检索 ----------
+def _search_knowledge(args: dict[str, Any], workspace_id: Optional[str], confirmed: bool = False) -> dict[str, Any]:
+    query = (args.get("query") or "").strip()
+    if not query or not workspace_id:
+        return {"answer": "知识库中未提供检索内容。", "hits": []}
+    hits = rag_store.search(workspace_id, query, top_k=5)
+    if not hits:
+        return {"answer": "知识库中未找到相关内容。", "hits": []}
+    text = "\n".join(f"【{h['doc_name']}】{h['text']}" for h in hits)
+    return {"answer": text, "hits": hits}
+
+
+register_tool(
+    "search_knowledge",
+    "在当前工作区知识库中检索与问题相关的文档片段，用于回答需要查阅资料的问题。",
+    {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "检索关键词或问题"}
+        },
+        "required": ["query"],
+    },
+    _search_knowledge,
+)
+
+
+# ---------- 内置工具：联网搜索 ----------
+def _web_search(args: dict[str, Any], workspace_id: Optional[str], confirmed: bool = False) -> dict[str, Any]:
+    query = (args.get("query") or "").strip()
+    if not query:
+        return {"answer": "未提供搜索关键词。", "hits": []}
+    hits = web_search.search(query, top_k=5)
+    return {"answer": web_search.format_hits(hits), "hits": hits}
+
+
+register_tool(
+    "web_search",
+    "联网搜索公开网页资料，用于查询时效性强、本地知识库没有的信息，如新闻、天气、价格、政策、最新动态等；可返回命中网页的正文摘录。",
+    {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "搜索关键词或问题"}
+        },
+        "required": ["query"],
+    },
+    _web_search,
+)
+
+
+# ---------- 内置工具：受限目录文件读写 ----------
+def _list_files(args: dict[str, Any], workspace_id: Optional[str], confirmed: bool = False) -> dict[str, Any]:
+    return file_tools.list_dir(args.get("path") or "")
+
+
+def _read_file(args: dict[str, Any], workspace_id: Optional[str], confirmed: bool = False) -> dict[str, Any]:
+    return file_tools.read_file(args.get("path") or "")
+
+
+def _write_file(args: dict[str, Any], workspace_id: Optional[str], confirmed: bool = False) -> dict[str, Any]:
+    return file_tools.write_file(args.get("path") or "", args.get("content") or "", confirmed)
+
+
+register_tool(
+    "list_files",
+    "列出受限目录下的文件与子目录；可传相对路径查看子目录。",
+    {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "相对目录路径，留空为根目录"}
+        },
+    },
+    _list_files,
+    False,
+)
+
+register_tool(
+    "read_file",
+    "读取受限目录内的文本文件内容（txt / md / json / csv / py / log 等）。",
+    {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "文件相对路径"}
+        },
+        "required": ["path"],
+    },
+    _read_file,
+    False,
+)
+
+register_tool(
+    "write_file",
+    "把文本内容写入受限目录内的文件；覆盖已有文件前需要用户二次确认。",
+    {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "文件相对路径"},
+            "content": {"type": "string", "description": "要写入的文本内容"},
+        },
+        "required": ["path", "content"],
+    },
+    _write_file,
+    True,
+)
