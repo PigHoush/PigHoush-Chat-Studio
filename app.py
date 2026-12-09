@@ -96,9 +96,23 @@ def load_config() -> dict[str, Any]:
         return json.load(f)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """原子写：先写同目录临时文件并落盘，再整体替换。
+
+    直接覆盖原文件时，若进程在写入中途被杀或断电，目标文件会变成半截 JSON，
+    下次读取解析失败、数据等于丢失。改为写入 .tmp 再用 os.replace 原子替换，
+    替换动作在同一文件系统内是原子的，要么是旧内容、要么是新内容。
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def save_config(cfg: dict[str, Any]) -> None:
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    _atomic_write_text(CONFIG_PATH, json.dumps(cfg, ensure_ascii=False, indent=2))
 
 
 config = load_config()
@@ -174,13 +188,21 @@ def _load_workspaces() -> list[dict[str, Any]]:
             data = json.loads(WS_PATH.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 return data
-        except Exception:
-            pass
+        except Exception as exc:
+            # 解析失败时把坏文件改名留档，避免被随后的 _save_workspaces 覆盖掉，
+            # 也让"工作区凭空消失"这件事在控制台留下可查的证据。
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            broken = WS_PATH.with_name(WS_PATH.name + f".corrupt-{stamp}")
+            try:
+                os.replace(WS_PATH, broken)
+                print(f"[warn] workspaces.json 解析失败，已备份为 {broken.name}: {exc}")
+            except Exception:
+                pass
     return []
 
 
 def _save_workspaces(wss: list[dict[str, Any]]) -> None:
-    WS_PATH.write_text(json.dumps(wss, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(WS_PATH, json.dumps(wss, ensure_ascii=False, indent=2))
 
 
 def _default_workspace() -> dict[str, Any]:
@@ -249,7 +271,7 @@ def get_conversation(conv_id: str) -> Optional[dict[str, Any]]:
 
 def save_conversation(data: dict[str, Any]) -> None:
     p = _conv_path(data["id"])
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(p, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def new_conversation(title: str = "新对话", workspace_id: Optional[str] = None) -> dict[str, Any]:
@@ -1602,6 +1624,32 @@ async def chat_stream(req: Request) -> StreamingResponse:
             )
             answer = ""
 
+            # ---- 流式过程中的保底落盘 ----
+            # 只在生成完全结束后保存一次的话，长回答中途断网、关页面或进程被杀，
+            # 这一轮问答（含用户刚提的问题）会整体丢失。这里节流写盘（≥3s 一次），
+            # 写入带 partial 标记的半成品；生成结束后的正式保存会覆盖掉它。
+            _partial_state = {"ts": time.time()}
+
+            def _persist_partial(chunks) -> None:
+                now_p = time.time()
+                if now_p - _partial_state["ts"] < 3.0:
+                    return
+                part = "".join(chunks)
+                # 太短的半成品没有存盘价值，等积累到一定长度再写；
+                # 时间戳不推进，下一个 delta 会重新判断。
+                if len(part.strip()) < 20:
+                    return
+                _partial_state["ts"] = now_p
+                conv["messages"] = history + [
+                    {"role": "user", "content": message, "images": images},
+                    {"role": "assistant", "content": part, "images": [], "partial": True},
+                ]
+                conv["updated_at"] = now_p
+                try:
+                    save_conversation(conv)
+                except Exception:
+                    pass
+
             if tool_defs:
                 # ---- Agent 工具调用编排（非流式循环，最多 3 轮）----
                 cur = list(messages)
@@ -1697,6 +1745,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
                     collected: list[str] = []
                     for delta in engine.chat_stream(messages, settings):
                         collected.append(delta)
+                        _persist_partial(collected)
                         yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
                     answer = clean_think("".join(collected))
                 else:
@@ -1708,6 +1757,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 collected: list[str] = []
                 for delta in engine.chat_stream(messages, settings):
                     collected.append(delta)
+                    _persist_partial(collected)
                     yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
                 answer = clean_think("".join(collected))
 
@@ -1717,6 +1767,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 retry_cols: list[str] = []
                 for delta in engine.chat_stream(messages, settings):
                     retry_cols.append(delta)
+                    _persist_partial(retry_cols)
                     yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
                 retry_raw = "".join(retry_cols)
                 retry_calls, retry_remainder = _extract_text_tool_calls(retry_raw)
