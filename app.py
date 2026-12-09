@@ -1292,6 +1292,15 @@ def _extract_image_urls(result: Any, limit: int = 8) -> list[str]:
     return found[:limit]
 
 
+# 工具返回里的图片地址由界面直接展示，模型不必再复述一遍链接
+_TOOL_IMAGE_NOTE = (
+    "工具返回的图片地址会在界面上自动显示给用户。"
+    "回答里不要再贴图片链接、本地绝对路径，也不要写 markdown 图片语法，"
+    "也不要写「点击链接查看」这类引导语；用一两句话说明图的内容和关键参数（尺寸、种子）即可。"
+    "一次请求只需要调用一次出图工具，成功返回后就基于结果作答，不要重复生成。"
+)
+
+
 def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
     """把 tool_call 的 arguments 解析成 dict，返回 (args, error)。
 
@@ -1751,6 +1760,8 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 sys_prompt = (sys_prompt + "\n\n参考资料（来自知识库，优先依据以下内容回答）：\n" + rag_context).strip()
             if memory_context:
                 sys_prompt = (sys_prompt + "\n\n用户长期记忆（以下为用户此前交代过的背景、项目设定与偏好，回答时结合使用）：\n" + memory_context).strip()
+            if use_tools and tool_defs_raw:
+                sys_prompt = (sys_prompt + "\n\n" + _TOOL_IMAGE_NOTE).strip()
             # 本地模型：把工具清单与 <tool_call> 格式写进 system，走文本兜底解析；
             # 云端模型保留原生 tools 调用，不注入这段文本引导。
             if use_tools and not is_cloud and tool_defs_raw:

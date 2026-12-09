@@ -1602,6 +1602,7 @@ async function send(){
   const aiNode=msgNode(aiMsg); $('messages').appendChild(aiNode);
   const bubble=aiNode.querySelector('.bubble');
   let toolTip='';
+  let waitTimer=null;
 
   try{
     const resp=await fetch('/api/chat/stream',{
@@ -1609,6 +1610,9 @@ async function send(){
       body:JSON.stringify({conversation_id:state.convId, workspace_id:state.workspaceId, use_rag:$('ragEnabled').checked, use_tools:$('agentTools').checked, local_only:($('localOnly').checked || state.netMode==='local'), quoted:state.quoted, message:text, images:pendingImages, settings:readSettings()})
     });
     const reader=resp.body.getReader(); const dec=new TextDecoder(); let buf=''; let answer='';
+    // 出图这类工具一跑就是几十秒，期间没有字流，靠走秒让用户知道没卡死
+    const repaint=()=>{bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;};
+    const stopWait=()=>{ if(waitTimer){ clearInterval(waitTimer); waitTimer=null; } };
     while(true){
       const {done,value}=await reader.read(); if(done)break;
       buf+=dec.decode(value,{stream:true});
@@ -1616,11 +1620,18 @@ async function send(){
       for(const line of lines){
         if(!line.startsWith('data:'))continue;
         const json=JSON.parse(line.slice(5).trim());
-        if(json.type==='delta'){answer+=json.text; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;}
+        if(json.type==='delta'){stopWait(); answer+=json.text; repaint();}
         else if(json.type==='warning'){toolTip+='<div class="tool-tip" style="color:var(--err)">⚠️ '+escapeHtml(json.text||'')+'</div>'; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
         else if(json.type==='sources'){aiMsg.sources=json.sources; aiMsg.sourceQuery=json.query||''; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
-        else if(json.type==='tool'){toolTip='<div class="tool-tip">🔧 调用工具：'+escapeHtml(json.tool||'')+'</div>'; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;}
-        else if(json.type==='image'){aiMsg.images=json.items||[]; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;}
+        else if(json.type==='tool'){
+          stopWait();
+          const tipName=escapeHtml(json.tool||'');
+          const paintTip=s=>{ toolTip='<div class="tool-tip">🔧 '+tipName+(s===null?'':' 运行中 '+s+'s'+(s>=10?'（首次加载模型较慢，请稍候）':''))+'</div>'; repaint(); };
+          paintTip(null);
+          const t0=Date.now();
+          waitTimer=setInterval(()=>paintTip(Math.floor((Date.now()-t0)/1000)),1000);
+        }
+        else if(json.type==='image'){stopWait(); aiMsg.images=json.items||[]; repaint();}
         else if(json.type==='confirm'){
           const label=json.tool||'', path=json.path||'', preview=(json.preview||'').slice(0,120);
           const exist=json.exists?'（已存在，将覆盖）':'';
@@ -1635,12 +1646,12 @@ async function send(){
             toolTip='<div class="tool-tip">⏭ 已取消写入：'+escapeHtml(path)+'</div>';
           }
         }
-        else if(json.type==='done'){answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg); bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
+        else if(json.type==='done'){stopWait(); answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg); repaint();}
         else if(json.type==='followups'){ renderFollowups(aiNode, json.items||[]); }
-        else if(json.type==='error'){bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(json.error)}</span>`;}
+        else if(json.type==='error'){stopWait(); bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(json.error)}</span>`;}
       }
     }
-  }catch(err){bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(String(err))}</span>`}
+  }catch(err){stopWait(); bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(String(err))}</span>`}
   state.sending=false; $('sendBtn').disabled=false;
   loadConversations();
 }
