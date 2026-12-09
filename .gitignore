@@ -1,0 +1,43 @@
+# ---- 本地配置（含 API Key，绝不入库）----
+config.json
+config.local.json
+*.key
+*.secret
+.env
+.env.*
+
+# ---- 模型权重与运行时（体积大，按需自行下载/安装）----
+models/
+python/
+runtime/
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+
+# ---- 会话与个人数据 ----
+conversations/
+memory/
+rag/
+files/
+archive/
+output/
+
+# ---- 备份与临时 ----
+_backup/
+_backup_*/
+*.bak
+*.bak-*
+_probe/
+
+# ---- 常规 ----
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+Thumbs.db
+
+# ---- 运行时生成（每次启动会改写）----
+workspaces.json
+*.bak*

@@ -1,0 +1,31 @@
+# PigHoush Chat Studio — 运行依赖
+# Python 3.13
+#
+# 安装前请注意两点：
+#
+# 1) torch / torchaudio 请按本机 CUDA 版本从 https://pytorch.org 安装。
+#    下表版本号取自开发机（2.13.0+cu130 / 2.11.0+cu130），
+#    直接 pip install 可能装到不匹配的构建，导致启动失败。
+#
+# 2) llama-cpp-python 需要 GPU 加速时，要带编译参数重装：
+#      set CMAKE_ARGS=-DGGML_CUDA=on
+#      pip install llama-cpp-python --no-cache-dir --force-reinstall
+#
+# 其余依赖可直接 pip install -r requirements.txt 安装。
+
+fastapi==0.163.2
+uvicorn==0.54.0
+httpx==0.28.1
+requests==2.32.5
+llama-cpp-python==0.4.6
+numpy==2.3.5
+torch==2.13.0
+torchaudio==2.11.0
+transformers==4.57.6
+pillow==12.1.0
+psutil==7.2.1
+beautifulsoup4==4.14.3
+python-docx==1.2.0
+python-pptx==1.0.2
+openpyxl==3.1.5
+pypdf==7.1.1

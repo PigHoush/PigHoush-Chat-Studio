@@ -1,0 +1,487 @@
+# -*- coding: utf-8 -*-
+"""PigHoush Chat Studio —— 本地 LLM 推理引擎（剥离 ComfyUI 耦合）。
+
+路径可移植：模型文件位于本程序目录下 models/LLM，配置里存相对路径，
+运行时以 __file__ 所在目录为基准拼绝对路径。整个文件夹搬走、models 跟随
+迁移即可正常使用，不绑定旧盘符或外部 ComfyUI 目录。
+"""
+import base64
+import gc
+import io
+import json
+import re
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from PIL import Image
+
+from llama_cpp import Llama
+
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "models" / "LLM"
+
+_THINK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
+_TOOLCALL_RE = re.compile(r"<tool_call\b[^>]*>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
+
+
+def clean_think(text: str) -> str:
+    """剥离 think 思考块与 tool_call 调用块。"""
+    if not isinstance(text, str) or not text:
+        return "" if text is None else str(text)
+    out = _THINK_RE.sub("", text)
+    out = _TOOLCALL_RE.sub("", out)
+    if re.search(r"</think>", out, re.IGNORECASE):
+        out = re.sub(r"^.*?</think>\s*", "", out, count=1, flags=re.DOTALL | re.IGNORECASE)
+    return out.replace("<think>", "").replace("</think>", "").strip()
+
+
+def encode_image_data_uri(data_uri: str, max_edge: int) -> str:
+    """把上传的图片压缩重编码为 JPEG data_uri，控制体积与上下文占用。"""
+    if not data_uri or not str(data_uri).startswith("data:image/"):
+        return data_uri
+    header, _, b64 = str(data_uri).partition(",")
+    raw = base64.b64decode(b64)
+    with Image.open(io.BytesIO(raw)) as pil:
+        pil = pil.convert("RGB")
+        w, h = pil.size
+        if max_edge > 0 and max(w, h) > max_edge:
+            scale = max_edge / float(max(w, h))
+            pil = pil.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.BICUBIC)
+        buf = io.BytesIO()
+        pil.save(buf, format="JPEG", quality=85, optimize=True)
+        body = buf.getvalue()
+    return "data:image/jpeg;base64," + base64.b64encode(body).decode("utf-8")
+
+
+def _trim_history_by_rounds(history: list[dict], max_rounds: int) -> list[dict]:
+    """按一问一答保留最近 N 轮，开头若是助手消息则剔除。"""
+    max_messages = max(1, int(max_rounds)) * 2
+    trimmed = list(history[-max_messages:])
+    while trimmed and trimmed[0]["role"] == "assistant":
+        trimmed.pop(0)
+    return trimmed
+
+
+def _content_text(item: dict) -> str:
+    """从历史消息内容取纯文本（兼容多模态 parts 列表）。"""
+    content = item.get("content") or ""
+    if isinstance(content, list):
+        return "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    return str(content)
+
+
+def trim_history_to_budget(engine: "Engine", history: list[dict], system_prompt: str,
+                           user_text: str, max_tokens: int, n_ctx: int,
+                           reserve_ratio: float = 0.08) -> list[dict]:
+    """按 token 预算二次裁剪历史。
+
+    预算 = n_ctx - 生成预留(max_tokens) - 安全余量；超预算时从最旧一条整轮剔除，
+    保留系统提示词与最近对话。本地模型用分词器精确计数；云端无分词器按字符粗估。
+    """
+    reserve = int(n_ctx * reserve_ratio)
+    budget = max(256, int(n_ctx - max_tokens - reserve))
+
+    def tok(text: str) -> int:
+        return engine.estimate_tokens(text or "")
+
+    trimmed = list(history)
+    total = tok(system_prompt) + tok(user_text)
+    for item in trimmed:
+        total += tok(_content_text(item))
+
+    while trimmed and total > budget:
+        dropped = trimmed.pop(0)
+        total -= tok(_content_text(dropped))
+
+    while trimmed and trimmed[0]["role"] == "assistant":
+        trimmed.pop(0)
+    return trimmed
+
+
+def build_messages(system_prompt: str, history: list[dict], user_text: str,
+                   user_images: list[str], max_edge: int) -> list[dict]:
+    """组装 llama.cpp chat_completion 消息列表，含多模态图片项。"""
+    messages: list[dict] = []
+    if system_prompt and system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+
+    for item in history:
+        role = item.get("role")
+        content = item.get("content") or ""
+        images = item.get("images") or []
+        if role == "user" and images:
+            parts: list[dict] = [{"type": "text", "text": content}]
+            for uri in images:
+                parts.append({"type": "image_url", "image_url": {"url": uri}})
+            messages.append({"role": "user", "content": parts})
+        else:
+            messages.append({"role": role, "content": content})
+
+    if user_images:
+        parts = [{"type": "text", "text": user_text}]
+        for uri in user_images:
+            parts.append({"type": "image_url", "image_url": {"url": uri}})
+        messages.append({"role": "user", "content": parts})
+    else:
+        messages.append({"role": "user", "content": user_text})
+    return messages
+
+
+class Engine:
+    """模型单例：已加载且配置一致则复用，否则卸载重载。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # 本地 llama.cpp 实例非线程安全：对话/翻译/摘要等所有本地推理
+        # 必须经这把锁串行化，避免并发调用把上下文写坏而产生空回答。
+        self._infer_lock = threading.RLock()
+        self.llm: Optional[Llama] = None
+        self._settings: Optional[dict] = None
+        self._cloud: Optional[dict] = None
+        self.last_error: str = ""
+
+    # ---------- 路径解析 ----------
+    @staticmethod
+    def _resolve(rel: Optional[str]) -> Optional[str]:
+        if not rel or rel == "无":
+            return None
+        p = MODELS_DIR / rel
+        return str(p) if p.exists() else None
+
+    # ---------- 加载 / 卸载 ----------
+    def load(self, model_cfg: dict) -> None:
+        with self._lock:
+            if self._settings == model_cfg:
+                return
+            self.unload()
+
+            provider = (model_cfg.get("provider") or "local").lower()
+
+            # 云端 OpenAI 兼容分支：不加载本地权重，仅保存连接配置
+            if provider == "openai_compatible":
+                base_url = (model_cfg.get("base_url") or "").strip().rstrip("/")
+                cloud_model = (model_cfg.get("cloud_model") or model_cfg.get("model") or "").strip()
+                api_key = model_cfg.get("api_key") or ""
+                if not base_url or not cloud_model:
+                    raise ValueError("云端模型缺少 base_url 或 cloud_model 配置")
+                self._cloud = {
+                    "base_url": base_url,
+                    "cloud_model": cloud_model,
+                    "api_key": api_key,
+                }
+                self._settings = dict(model_cfg)
+                self.last_error = ""
+                return
+
+            model_path = self._resolve(model_cfg.get("model"))
+            if not model_path:
+                raise FileNotFoundError(
+                    f"找不到主模型文件：{model_cfg.get('model')}（应位于 {MODELS_DIR}）"
+                )
+            mmproj_path = self._resolve(model_cfg.get("mmproj"))
+
+            n_ctx = int(model_cfg.get("n_ctx", 8192))
+            n_gpu_layers = int(model_cfg.get("n_gpu_layers", -1))
+            enable_think = bool(model_cfg.get("enable_thinking", False))
+            preserve_think = bool(model_cfg.get("preserve_thinking", False))
+
+            family = (model_cfg.get("family") or "").lower()
+            chat_handler = None
+            if mmproj_path:
+                if family.startswith("minicpm"):
+                    from llama_cpp.llama_chat_format import MiniCPMv45ChatHandler
+                    chat_handler = MiniCPMv45ChatHandler(
+                        mmproj_path=mmproj_path,
+                        enable_thinking=enable_think,
+                        verbose=False,
+                    )
+                else:
+                    from llama_cpp.llama_chat_format import Qwen35ChatHandler
+                    try:
+                        chat_handler = Qwen35ChatHandler(
+                            mmproj_path=mmproj_path,
+                            enable_thinking=enable_think,
+                            preserve_thinking=preserve_think,
+                            add_vision_id=True,
+                            verbose=False,
+                        )
+                    except TypeError:
+                        # 版本参数名差异兜底
+                        chat_handler = Qwen35ChatHandler(
+                            mmproj_path=mmproj_path,
+                            enable_thinking=enable_think,
+                            preserve_thinking=preserve_think,
+                            verbose=False,
+                        )
+
+            self.llm = Llama(
+                model_path=model_path,
+                chat_handler=chat_handler,
+                n_ctx=n_ctx,
+                n_gpu_layers=n_gpu_layers,
+                verbose=False,
+            )
+            self._settings = dict(model_cfg)
+            self.last_error = ""
+
+    def unload(self) -> None:
+        try:
+            if self.llm is not None and hasattr(self.llm, "close"):
+                self.llm.close()
+        except Exception:
+            pass
+        self.llm = None
+        self._cloud = None
+        self._settings = None
+        gc.collect()
+
+    def is_loaded(self) -> bool:
+        return self.llm is not None or self._cloud is not None
+
+    def status(self) -> dict:
+        s = self._settings or {}
+        provider = (s.get("provider") or "local").lower()
+        return {
+            "loaded": self.is_loaded(),
+            "provider": provider,
+            "model": s.get("cloud_model") or s.get("model", ""),
+            "family": s.get("family", ""),
+            "vision": bool(s.get("vision")) or (bool(s.get("mmproj")) and s.get("mmproj") != "无"),
+            "error": self.last_error,
+        }
+
+    # ---------- 推理 ----------
+    def estimate_tokens(self, text: str) -> int:
+        """估算文本 token 数：本地模型走分词器精确计数；云端无分词器按字符粗估（约 1.6 字/token）。"""
+        if not text:
+            return 0
+        if self.llm is not None:
+            try:
+                return len(self.llm.tokenize(text.encode("utf-8"), add_bos=False))
+            except Exception:
+                pass
+        return max(1, round(len(text) / 1.6))
+
+    def _params(self, settings: dict) -> dict:
+        seed = int(settings.get("seed", 0) or 0)
+        if settings.get("seed_mode", "randomize") == "randomize":
+            seed = 0
+        return {
+            "max_tokens": int(settings.get("max_tokens", 4096)),
+            "temperature": float(settings.get("temperature", 0.7)),
+            "top_p": float(settings.get("top_p", 0.9)),
+            "top_k": int(settings.get("top_k", 20)),
+            "repeat_penalty": float(settings.get("repeat_penalty", 1.0)),
+            "frequency_penalty": float(settings.get("frequency_penalty", 0.0)),
+            "presence_penalty": float(settings.get("presence_penalty", 0.0)),
+            "seed": seed,
+        }
+
+    # ---------- 云端（OpenAI 兼容）----------
+    @staticmethod
+    def _cloud_urls(base_url: str) -> list[str]:
+        """展开接口基址：原样 + 自动补 /v1（多数国产服务要带 /v1）。"""
+        b = (base_url or "").strip().rstrip("/")
+        if not b:
+            return []
+        if b.endswith("/chat/completions"):
+            return [b]
+        urls = [b + "/chat/completions"]
+        if not b.endswith("/v1"):
+            urls.append(b + "/v1/chat/completions")
+        return urls
+
+    @staticmethod
+    def _cloud_err(code: int, text: str) -> str:
+        """把接口返回的错误翻成一句能照做的话。"""
+        detail = ""
+        try:
+            obj = json.loads(text or "{}")
+            err = obj.get("error") if isinstance(obj, dict) else None
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("type") or "")
+            elif err:
+                detail = str(err)
+        except Exception:
+            detail = (text or "").strip()
+        detail = " ".join(detail.split())[:300]
+        if code in (401, 403):
+            tip = "API Key 无效或无权限，请在模型档案里重新填写密钥"
+        elif code == 404:
+            tip = "接口路径不存在，检查基址是否要带 /v1"
+        elif code == 429:
+            tip = "触发限流或额度不足，稍后重试"
+        elif code == 400:
+            tip = "请求被拒绝，模型名可能写错"
+        elif code >= 500:
+            tip = "在线服务端错误"
+        else:
+            tip = "在线接口返回异常"
+        return f"{tip}（HTTP {code}）{('：' + detail) if detail else ''}"
+
+    @staticmethod
+    def _cloud_headers(api_key: str) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    def _cloud_stream(self, messages: list[dict], settings: dict):
+        """OpenAI 兼容云端流式输出。"""
+        cfg = self._cloud or {}
+        cloud_model = cfg.get("cloud_model") or ""
+        params = self._params(settings)
+        payload = {
+            "model": cloud_model,
+            "messages": messages,
+            "stream": True,
+            "max_tokens": params["max_tokens"],
+            "temperature": params["temperature"],
+            "top_p": params["top_p"],
+        }
+        headers = self._cloud_headers(cfg.get("api_key") or "")
+        urls = self._cloud_urls(cfg.get("base_url") or "")
+        if not urls:
+            raise RuntimeError("云端模型缺少接口地址，请在模型档案里补上 base_url")
+
+        reasoning: list[str] = []
+        got_content = False
+        try:
+            with httpx.Client(timeout=httpx.Timeout(180.0, connect=20.0)) as client:
+                for idx, url in enumerate(urls):
+                    with client.stream("POST", url, json=payload, headers=headers) as resp:
+                        if resp.status_code == 404 and idx < len(urls) - 1:
+                            resp.read()
+                            continue
+                        if resp.status_code >= 400:
+                            raise RuntimeError(
+                                self._cloud_err(resp.status_code, resp.read().decode("utf-8", "replace"))
+                            )
+                        for line in resp.iter_lines():
+                            if not line:
+                                continue
+                            if line.startswith("data:"):
+                                line = line[5:].strip()
+                            if line == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(line)
+                                delta = (obj.get("choices") or [{}])[0].get("delta") or {}
+                                piece = delta.get("content")
+                                think = delta.get("reasoning_content") or delta.get("reasoning")
+                            except Exception:
+                                piece = None
+                                think = None
+                            if think:
+                                reasoning.append(str(think))
+                            if piece:
+                                got_content = True
+                                yield piece
+                        break
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("在线接口响应超时：既可能是网络慢，也可能是该模型排队，换一个模型或稍后重试") from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"连不上在线接口（{type(exc).__name__}）：检查网络、代理与接口地址") from exc
+
+        # 推理类模型（R1 等）可能只给 reasoning_content：把它当正文输出，避免整段空回答
+        if not got_content and reasoning:
+            yield "".join(reasoning)
+
+    def _cloud_complete(self, messages: list[dict], settings: dict,
+                        tools: Optional[list[dict]] = None) -> dict:
+        """OpenAI 兼容云端非流式，返回完整 message dict（含 tool_calls）。"""
+        cfg = self._cloud or {}
+        cloud_model = cfg.get("cloud_model") or ""
+        params = self._params(settings)
+        payload: dict[str, Any] = {
+            "model": cloud_model,
+            "messages": messages,
+            "stream": False,
+            "max_tokens": params["max_tokens"],
+            "temperature": params["temperature"],
+            "top_p": params["top_p"],
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        headers = self._cloud_headers(cfg.get("api_key") or "")
+        urls = self._cloud_urls(cfg.get("base_url") or "")
+        if not urls:
+            raise RuntimeError("云端模型缺少接口地址，请在模型档案里补上 base_url")
+
+        try:
+            with httpx.Client(timeout=httpx.Timeout(180.0, connect=20.0)) as client:
+                last_text = ""
+                for idx, url in enumerate(urls):
+                    resp = client.post(url, json=payload, headers=headers)
+                    if resp.status_code == 404 and idx < len(urls) - 1:
+                        last_text = resp.text
+                        continue
+                    if resp.status_code >= 400:
+                        raise RuntimeError(self._cloud_err(resp.status_code, resp.text))
+                    data = resp.json()
+                    message = (data.get("choices") or [{}])[0].get("message") or {}
+                    if not message.get("content") and message.get("reasoning_content"):
+                        message["content"] = message["reasoning_content"]
+                    return message
+                raise RuntimeError(self._cloud_err(404, last_text))
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("在线接口响应超时：既可能是网络慢，也可能是该模型排队，换一个模型或稍后重试") from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"连不上在线接口（{type(exc).__name__}）：检查网络、代理与接口地址") from exc
+
+    def complete(self, messages: list[dict], settings: dict,
+                 tools: Optional[list[dict]] = None) -> dict:
+        """非流式返回完整 message dict；本地与云端统一，message 可能带 tool_calls。"""
+        if self._cloud is not None:
+            return self._cloud_complete(messages, settings, tools)
+        if self.llm is None:
+            raise RuntimeError("模型尚未加载。")
+        kwargs = self._params(settings)
+        kwargs["messages"] = messages
+        # 本地 GGUF 经 llama.cpp 对 OpenAI tools 结构兼容有限：
+        # 工具清单与调用格式由 system 文本引导，模型以 <tool_call> 文本块兜底，
+        # 这里不再向本地 create_chat_completion 注入 tools，避免参数不兼容导致整段编排回退。
+        with self._infer_lock:
+            resp = self.llm.create_chat_completion(**kwargs)
+        return resp["choices"][0]["message"]
+
+    def chat_stream(self, messages: list[dict], settings: dict):
+        if self._cloud is not None:
+            yield from self._cloud_stream(messages, settings)
+            return
+        if self.llm is None:
+            raise RuntimeError("模型尚未加载。")
+        kwargs = self._params(settings)
+        kwargs["messages"] = messages
+        kwargs["stream"] = True
+        with self._infer_lock:
+            stream = self.llm.create_chat_completion(**kwargs)
+            for chunk in stream:
+                try:
+                    delta = chunk["choices"][0]["delta"].get("content")
+                except (KeyError, IndexError, TypeError):
+                    delta = None
+                if delta:
+                    yield delta
+
+    def chat(self, messages: list[dict], settings: dict) -> str:
+        if self._cloud is not None:
+            return "".join(self._cloud_stream(messages, settings))
+        if self.llm is None:
+            raise RuntimeError("模型尚未加载。")
+        kwargs = self._params(settings)
+        kwargs["messages"] = messages
+        kwargs["stream"] = False
+        with self._infer_lock:
+            result = self.llm.create_chat_completion(**kwargs)
+        try:
+            content = result["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            return str(result)
+        if isinstance(content, list):
+            parts = [p.get("text", "") if isinstance(p, dict) else str(p) for p in content]
+            content = "\n".join(parts)
+        return str(content)

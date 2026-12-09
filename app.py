@@ -1,0 +1,1799 @@
+# -*- coding: utf-8 -*-
+"""PigHoush Chat Studio —— FastAPI 入口。
+
+纯文字连续对话 + 本地 VL 看图理解；不依赖常驻 ComfyUI 画图实例。
+"""
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import threading
+import time
+import urllib.request
+import uuid
+import webbrowser
+import zipfile
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import quote
+
+import psutil
+import httpx
+import subprocess
+from fastapi import FastAPI, Request, UploadFile, File
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from engine import (
+    BASE_DIR,
+    Engine,
+    build_messages,
+    clean_think,
+    encode_image_data_uri,
+    _trim_history_by_rounds,
+    trim_history_to_budget,
+)
+import rag_store
+import tools
+import file_tools
+import memory_store
+import asr_store
+import draft_store
+
+CONV_DIR = BASE_DIR / "conversations"
+WS_PATH = BASE_DIR / "workspaces.json"
+WEB_DIR = BASE_DIR / "web"
+CONFIG_PATH = BASE_DIR / "config.json"
+CONV_DIR.mkdir(parents=True, exist_ok=True)
+
+engine = Engine()
+_lock = threading.Lock()
+
+# 联网工具：离线或本地优先时从工具清单剔除，只保留本地工具
+_WEB_TOOLS = {"web_search"}
+_online_cache: Optional[bool] = None
+
+
+def _probe_online(force: bool = False) -> bool:
+    """探测联网搜索源是否可达；结果缓存，离线/超时返回 False。"""
+    global _online_cache
+    if _online_cache is not None and not force:
+        return _online_cache
+    online = False
+    try:
+        req = urllib.request.Request(
+            "https://cn.bing.com",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            online = getattr(resp, "status", 200) < 500
+    except Exception:
+        online = False
+    _online_cache = online
+    return online
+
+
+# ---------- 联网 / 本地模式 ----------
+def _network_mode() -> str:
+    """当前网络模式：online=允许联网（搜索 / 抓取 / 云端模型），local=应用级离线。"""
+    return (config.get("network_mode") or "online").lower()
+
+
+def _is_local_mode() -> bool:
+    return _network_mode() == "local"
+
+
+def _reachable_online() -> bool:
+    """本地离线模式下不主动发起联网探测，直接视为不可达。"""
+    return False if _is_local_mode() else _probe_online()
+
+
+# ---------- 配置 ----------
+def load_config() -> dict[str, Any]:
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+config = load_config()
+
+
+# ---------- 模型档案 ----------
+def _model_profiles() -> list[dict[str, Any]]:
+    return config.get("models") or []
+
+
+def _find_model(model_id: str) -> Optional[dict[str, Any]]:
+    for m in _model_profiles():
+        if m.get("id") == model_id:
+            return m
+    return None
+
+
+def _active_model_cfg() -> dict[str, Any]:
+    m = _find_model(config.get("active_model", ""))
+    if m:
+        return m
+    profiles = _model_profiles()
+    if profiles:
+        return profiles[0]
+    return config["model"]
+
+
+def _fit_tags(m: dict[str, Any]) -> list[str]:
+    """按档案类型 / 视觉 / 标签推导适用场景，供前端模型推荐展示。"""
+    fit: list[str] = []
+    if m.get("vision"):
+        fit.append("看图")
+    fam = (m.get("family") or "").lower()
+    if fam.startswith("deepseek"):
+        fit.append("推理")
+    if fam == "devstral":
+        fit.append("代码/工程")
+    tags = m.get("tags") or []
+    if any(t in ("写作", "台词", "脚本") for t in tags):
+        fit.append("写作")
+    if any(t in ("轻量", "日常对话") for t in tags):
+        fit.append("日常")
+    return fit or ["通用"]
+
+
+def _public_profile(m: dict[str, Any]) -> dict[str, Any]:
+    provider = (m.get("provider") or "local").lower()
+    key = m.get("api_key") or ""
+    # 云端档案：只回显接口地址与密钥指纹，密钥原文永不出后端
+    return {
+        "id": m.get("id"),
+        "name": m.get("name", m.get("id")),
+        "family": m.get("family", ""),
+        "vision": bool(m.get("vision")),
+        "tags": m.get("tags", []),
+        "note": m.get("note", ""),
+        "provider": provider,
+        "cloud_model": m.get("cloud_model", ""),
+        "base_url": (m.get("base_url") or "") if provider == "openai_compatible" else "",
+        "has_key": bool(key),
+        "key_hint": ("…" + key[-4:]) if len(key) >= 8 else ("已设置" if key else ""),
+        "model": m.get("model", ""),
+        "mmproj": m.get("mmproj", "无"),
+        "n_ctx": int(m.get("n_ctx", 8192)),
+        "fit": _fit_tags(m),
+    }
+
+
+# ---------- 工作区 ----------
+def _load_workspaces() -> list[dict[str, Any]]:
+    if WS_PATH.exists():
+        try:
+            data = json.loads(WS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+    return []
+
+
+def _save_workspaces(wss: list[dict[str, Any]]) -> None:
+    WS_PATH.write_text(json.dumps(wss, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _default_workspace() -> dict[str, Any]:
+    wss = _load_workspaces()
+    if not wss:
+        ws = {
+            "id": uuid.uuid4().hex[:12],
+            "name": "默认",
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+        wss.append(ws)
+        _save_workspaces(wss)
+        return ws
+    return wss[0]
+
+
+def _find_workspace(ws_id: str) -> Optional[dict[str, Any]]:
+    for w in _load_workspaces():
+        if w.get("id") == ws_id:
+            return w
+    return None
+
+
+# ---------- 会话持久化 ----------
+def _conv_path(conv_id: str) -> Path:
+    safe = "".join(c for c in conv_id if c.isalnum() or c in "-_")
+    return CONV_DIR / f"{safe}.json"
+
+
+def list_conversations(workspace_id: Optional[str] = None) -> list[dict[str, Any]]:
+    default_id = _default_workspace()["id"]
+    wid = workspace_id or default_id
+    items: list[dict[str, Any]] = []
+    for p in CONV_DIR.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if data.get("workspace_id", default_id) != wid:
+                continue
+            msgs = data.get("messages", [])
+            preview = ""
+            for m in reversed(msgs):
+                if m.get("content"):
+                    preview = m["content"][:40]
+                    break
+            items.append({
+                "id": data.get("id", p.stem),
+                "title": data.get("title", "新对话"),
+                "created_at": data.get("created_at", 0),
+                "updated_at": data.get("updated_at", 0),
+                "count": len(msgs),
+                "preview": preview,
+            })
+        except Exception:
+            continue
+    items.sort(key=lambda x: x.get("updated_at", 0), reverse=True)
+    return items
+
+
+def get_conversation(conv_id: str) -> Optional[dict[str, Any]]:
+    p = _conv_path(conv_id)
+    if not p.exists():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save_conversation(data: dict[str, Any]) -> None:
+    p = _conv_path(data["id"])
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def new_conversation(title: str = "新对话", workspace_id: Optional[str] = None) -> dict[str, Any]:
+    now = time.time()
+    ws_id = workspace_id or _default_workspace()["id"]
+    data = {
+        "id": uuid.uuid4().hex[:12],
+        "title": title,
+        "workspace_id": ws_id,
+        "created_at": now,
+        "updated_at": now,
+        "messages": [],
+    }
+    save_conversation(data)
+    return data
+
+
+# ---------- 监控 ----------
+def read_stats() -> dict[str, Any]:
+    cpu = psutil.cpu_percent(interval=0.3)
+    mem = psutil.virtual_memory()
+    swap = psutil.swap_memory()
+    try:
+        proc_ram = psutil.Process().memory_info().rss // 1024 // 1024
+    except Exception:
+        proc_ram = 0
+    gpu_util = gpu_temp = gpu_power = vram_used = vram_total = 0
+    gpu_name = ""
+    try:
+        smi = r"C:\Windows\System32\nvidia-smi.exe"
+        r = subprocess.run(
+            [smi, "--query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, encoding="gbk",
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            p = [x.strip() for x in r.stdout.strip().split(",")]
+            if len(p) >= 6:
+                gpu_name = p[0]
+                gpu_util = int(p[1])
+                gpu_temp = int(float(p[2]))
+                gpu_power = float(p[3])
+                vram_used, vram_total = int(p[4]), int(p[5])
+    except Exception:
+        pass
+    return {
+        "cpu": cpu,
+        "mem_used": mem.used // 1024 // 1024,
+        "mem_total": mem.total // 1024 // 1024,
+        "swap_used": swap.used // 1024 // 1024,
+        "swap_total": swap.total // 1024 // 1024,
+        "proc_ram": proc_ram,
+        "gpu_name": gpu_name,
+        "gpu_util": gpu_util,
+        "gpu_temp": gpu_temp,
+        "gpu_power": gpu_power,
+        "vram_used": vram_used,
+        "vram_total": vram_total,
+    }
+
+
+# ---------- 应用 ----------
+app = FastAPI(title="PigHoush Chat Studio")
+app.mount("/web", StaticFiles(directory=WEB_DIR), name="web")
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    # 启动后台预加载模型，不阻塞服务起来。
+    # PIG_NO_PRELOAD=1 时跳过预加载：显卡正被别的工程占着、只想用云端模型时按需手动切即可。
+    def _load() -> None:
+        if (os.environ.get("PIG_NO_PRELOAD") or "").strip().lower() in ("1", "true", "yes", "on"):
+            print("[startup] PIG_NO_PRELOAD=1，本次启动不预加载模型")
+            return
+        try:
+            engine.load(_active_model_cfg())
+        except Exception as exc:  # noqa: BLE001
+            engine.last_error = str(exc)
+
+    threading.Thread(target=_load, daemon=True).start()
+
+    if config.get("open_browser", True):
+        def _open() -> None:
+            time.sleep(1.5)
+            webbrowser.open(f"http://{config['host']}:{config['port']}/")
+        threading.Thread(target=_open, daemon=True).start()
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    return HTMLResponse(content=html)
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "engine": engine.status(),
+        "online": _reachable_online(),
+        "network_mode": _network_mode(),
+        "config": {"port": config["port"]},
+    }
+
+
+@app.get("/api/network")
+def get_network() -> dict[str, Any]:
+    return {"mode": _network_mode(), "online": _reachable_online(), "local_only": _is_local_mode()}
+
+
+@app.post("/api/network")
+async def set_network(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    mode = (body.get("mode") or "online").lower()
+    if mode not in ("online", "local"):
+        return JSONResponse({"ok": False, "error": "模式必须为 online 或 local"}, status_code=400)
+    config["network_mode"] = mode
+    save_config(config)
+    return {"ok": True, "mode": mode, "online": _reachable_online(), "local_only": mode == "local"}
+
+
+@app.get("/api/stats")
+def stats() -> dict[str, Any]:
+    return read_stats()
+
+
+@app.get("/api/settings")
+def get_settings() -> dict[str, Any]:
+    return {
+        "defaults": config["defaults"],
+        "presets": config.get("prompt_presets", []),
+        "active": config.get("active_model"),
+        "models": [_public_profile(m) for m in _model_profiles()],
+    }
+
+
+@app.get("/api/models")
+def list_models() -> dict[str, Any]:
+    return {
+        "active": config.get("active_model"),
+        "items": [_public_profile(m) for m in _model_profiles()],
+    }
+
+
+@app.post("/api/model/switch")
+async def switch_model(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    target = _find_model(body.get("id", ""))
+    if not target:
+        return JSONResponse({"ok": False, "error": "模型档案不存在"}, status_code=404)
+    if _is_local_mode() and (target.get("provider") or "local").lower() == "openai_compatible":
+        return JSONResponse({"ok": False, "error": "本地离线模式下不可切换到云端模型"}, status_code=400)
+    try:
+        engine.load(target)
+        config["active_model"] = target["id"]
+        config["model"] = {
+            "provider": target.get("provider", "local"),
+            "family": target.get("family", ""),
+            "model": target.get("model"),
+            "mmproj": target.get("mmproj"),
+            "n_ctx": target.get("n_ctx", 8192),
+            "n_gpu_layers": target.get("n_gpu_layers", -1),
+            "enable_thinking": target.get("enable_thinking", False),
+            "preserve_thinking": target.get("preserve_thinking", False),
+            "base_url": target.get("base_url"),
+            "api_key": target.get("api_key"),
+            "cloud_model": target.get("cloud_model"),
+        }
+        save_config(config)
+        return {"ok": True, "engine": engine.status(), "model": _public_profile(target)}
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+_CLOUD_PROVIDER = "openai_compatible"
+
+
+def _model_from_body(body: dict[str, Any], existing: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    m = dict(existing) if existing else {}
+    provider = (body.get("provider") or m.get("provider") or "local").lower()
+    if provider not in ("local", _CLOUD_PROVIDER):
+        provider = "local"
+    m["provider"] = provider
+    m["name"] = (body.get("name") or m.get("name") or "").strip()
+    m["family"] = (body.get("family") or m.get("family") or "").strip()
+    raw_tags = body.get("tags")
+    if isinstance(raw_tags, list):
+        m["tags"] = [str(t).strip() for t in raw_tags if str(t).strip()]
+    elif raw_tags is not None:
+        m["tags"] = [t.strip() for t in str(raw_tags).replace("，", ",").split(",") if t.strip()]
+    else:
+        m["tags"] = list(m.get("tags") or [])
+    note = body.get("note")
+    m["note"] = str(note if note is not None else m.get("note", "") or "").strip()
+    m["vision"] = bool(body.get("vision", m.get("vision", False)))
+    m["n_gpu_layers"] = int(body.get("n_gpu_layers", m.get("n_gpu_layers", -1)))
+    m["enable_thinking"] = bool(body.get("enable_thinking", m.get("enable_thinking", False)))
+    m["preserve_thinking"] = bool(body.get("preserve_thinking", m.get("preserve_thinking", False)))
+
+    if provider == _CLOUD_PROVIDER:
+        # 云端档案：只需要接口地址 + 密钥 + 在线模型名，不加载本地权重
+        base = body.get("base_url")
+        base = (base if base is not None else m.get("base_url", "")) or ""
+        base = str(base).strip().rstrip("/")
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")]
+        m["base_url"] = base
+        cm = (body.get("cloud_model") or body.get("model") or m.get("cloud_model") or "").strip()
+        m["cloud_model"] = cm
+        m["model"] = cm  # 兼容旧字段：状态栏、日志、切换回写统一读 model
+        m["mmproj"] = "无"
+        m["n_ctx"] = max(1024, int(body.get("n_ctx") or m.get("n_ctx") or 32768))
+        # api_key 三态：未传或传空串 = 保留原值；clear_key=true = 清空；有值 = 覆盖
+        if body.get("clear_key"):
+            m["api_key"] = ""
+        else:
+            raw_key = body.get("api_key")
+            if isinstance(raw_key, str) and raw_key.strip():
+                m["api_key"] = raw_key.strip()
+        if not m["family"]:
+            m["family"] = "openai"
+    else:
+        m["model"] = (body.get("model") or m.get("model") or "").strip()
+        m["mmproj"] = (body.get("mmproj") or m.get("mmproj") or "无").strip()
+        m["n_ctx"] = max(256, int(body.get("n_ctx") or m.get("n_ctx") or 8192))
+        m.pop("base_url", None)
+        m.pop("cloud_model", None)
+    return m
+
+
+def _validate_model(m: dict[str, Any]) -> Optional[str]:
+    """档案必填校验；返回中文错误文案，None 表示通过。"""
+    if not m.get("name"):
+        return "显示名称不能为空"
+    if (m.get("provider") or "local").lower() == _CLOUD_PROVIDER:
+        if not m.get("base_url"):
+            return "接口地址不能为空，例如 https://api.deepseek.com/v1"
+        if not m.get("cloud_model"):
+            return "在线模型名不能为空，例如 deepseek-chat"
+    elif not m.get("model"):
+        return "模型文件不能为空"
+    return None
+
+
+@app.post("/api/models")
+async def add_model(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    m = _model_from_body(body)
+    err = _validate_model(m)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    m["id"] = uuid.uuid4().hex[:8]
+    config.setdefault("models", []).append(m)
+    save_config(config)
+    return {"ok": True, "model": _public_profile(m)}
+
+
+@app.put("/api/models/{mid}")
+async def update_model(mid: str, req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    target = _find_model(mid)
+    if not target:
+        return JSONResponse({"ok": False, "error": "模型档案不存在"}, status_code=404)
+    m = _model_from_body(body, target)
+    err = _validate_model(m)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    m["id"] = mid
+    target.clear()
+    target.update(m)
+    save_config(config)
+    return {"ok": True, "model": _public_profile(target)}
+
+
+@app.delete("/api/models/{mid}")
+def delete_model(mid: str) -> dict[str, Any]:
+    profiles = config.get("models", [])
+    target = _find_model(mid)
+    if not target:
+        return JSONResponse({"ok": False, "error": "模型档案不存在"}, status_code=404)
+    config["models"] = [m for m in profiles if m.get("id") != mid]
+    if config.get("active_model") == mid:
+        config["active_model"] = config["models"][0]["id"] if config["models"] else ""
+    save_config(config)
+    return {"ok": True, "active": config.get("active_model")}
+
+
+def _cloud_candidates(base: str) -> list[str]:
+    """把用户填的接口基址展开成候选：原样 + 补 /v1（多数国产服务要 /v1）。"""
+    b = (base or "").strip().rstrip("/")
+    if not b:
+        return []
+    if b.endswith("/chat/completions"):
+        b = b[: -len("/chat/completions")].rstrip("/")
+    out = [b]
+    if not b.endswith("/v1"):
+        out.append(b + "/v1")
+    return out
+
+
+def _http_err_text(code: int, body_text: str) -> str:
+    """把接口的 HTTP 错误翻成人能看懂的一句中文。"""
+    detail = ""
+    try:
+        obj = json.loads(body_text or "{}")
+        err = obj.get("error") if isinstance(obj, dict) else None
+        if isinstance(err, dict):
+            detail = str(err.get("message") or err.get("type") or "")
+        elif err:
+            detail = str(err)
+        if not detail and isinstance(obj, dict):
+            detail = str(obj.get("message") or obj.get("detail") or "")
+    except Exception:
+        detail = (body_text or "").strip()
+    detail = " ".join(detail.split())[:300]
+    if code in (401, 403):
+        tip = "API Key 无效或无权限"
+    elif code == 404:
+        tip = "路径不存在，检查基址是否要带 /v1"
+    elif code == 429:
+        tip = "触发限流或额度不足"
+    elif code == 400:
+        tip = "请求被拒绝（模型名可能不对）"
+    elif code >= 500:
+        tip = "服务端错误"
+    else:
+        tip = "接口返回异常"
+    return f"{tip}（HTTP {code}）：{detail}" if detail else f"{tip}（HTTP {code}）"
+
+
+@app.post("/api/models/probe")
+async def probe_model(req: Request) -> dict[str, Any]:
+    """探测 OpenAI 兼容接口：验基址与密钥，尽量拉回模型列表。"""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    base = (body.get("base_url") or "").strip()
+    api_key = (body.get("api_key") or "").strip()
+    saved_id = (body.get("id") or "").strip()
+    # 编辑已有档案时，前端不重复回传密钥与地址，这里从档案里补齐
+    if saved_id and (not base or not api_key):
+        saved = _find_model(saved_id) or {}
+        if not base:
+            base = saved.get("base_url") or ""
+        if not api_key:
+            api_key = saved.get("api_key") or ""
+    if not base:
+        return JSONResponse({"ok": False, "error": "请先填写接口地址"}, status_code=200)
+    if _is_local_mode():
+        return JSONResponse({"ok": False, "error": "当前是本地离线模式，已禁止访问外网接口；先切回在线模式"}, status_code=200)
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    errors: list[str] = []
+    for cand in _cloud_candidates(base):
+        t0 = time.time()
+        try:
+            with httpx.Client(timeout=httpx.Timeout(12.0, connect=8.0)) as client:
+                r = client.get(cand + "/models", headers=headers)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{cand}：连接失败（{type(exc).__name__}）")
+            continue
+        if r.status_code == 200:
+            ids: list[str] = []
+            try:
+                data = r.json().get("data") or []
+                ids = [str(x.get("id")) for x in data if isinstance(x, dict) and x.get("id")]
+            except Exception:
+                ids = []
+            if ids:
+                return {
+                    "ok": True,
+                    "base_url": cand,
+                    "latency_ms": int((time.time() - t0) * 1000),
+                    "count": len(ids),
+                    "models": ids[:200],
+                }
+            errors.append(f"{cand}：/models 返回空列表")
+            continue
+        err = _http_err_text(r.status_code, r.text)
+        errors.append(f"{cand}：{err}")
+        if r.status_code in (401, 403):
+            return JSONResponse({"ok": False, "error": err}, status_code=200)
+
+    # /models 拉不到 → 用一句最小对话确认服务本身是否可用
+    model_name = (body.get("cloud_model") or "").strip()
+    if model_name:
+        for cand in _cloud_candidates(base):
+            t0 = time.time()
+            try:
+                with httpx.Client(timeout=httpx.Timeout(40.0, connect=8.0)) as client:
+                    r = client.post(
+                        cand + "/chat/completions",
+                        headers=headers,
+                        json={
+                            "model": model_name,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 1,
+                            "stream": False,
+                        },
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{cand}：连接失败（{type(exc).__name__}）")
+                continue
+            if r.status_code == 200:
+                return {
+                    "ok": True,
+                    "base_url": cand,
+                    "latency_ms": int((time.time() - t0) * 1000),
+                    "count": 0,
+                    "models": [],
+                    "note": "对话接口可用，但该服务没提供模型列表，请手工填写模型名",
+                }
+            err = _http_err_text(r.status_code, r.text)
+            errors.append(f"{cand}：{err}")
+            if r.status_code in (401, 403):
+                break
+    uniq = list(dict.fromkeys(errors))
+    return JSONResponse({"ok": False, "error": "；".join(uniq[:4]) or "无法连接该接口"}, status_code=200)
+
+
+# ---------- 工作区路由 ----------
+@app.get("/api/workspaces")
+def workspaces() -> dict[str, Any]:
+    wss = _load_workspaces() or [_default_workspace()]
+    default_id = wss[0]["id"]
+    out: list[dict[str, Any]] = []
+    for ws in wss:
+        conv_ids: list[dict[str, Any]] = []
+        for p in CONV_DIR.glob("*.json"):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                if d.get("workspace_id", default_id) == ws["id"]:
+                    conv_ids.append(d)
+            except Exception:
+                continue
+        last = max((c.get("updated_at", 0) for c in conv_ids), default=ws.get("updated_at", 0))
+        out.append({
+            "id": ws["id"],
+            "name": ws.get("name", "默认"),
+            "count": len(conv_ids),
+            "updated_at": last,
+        })
+    return {"items": out}
+
+
+@app.post("/api/workspaces")
+async def create_workspace(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    name = (body.get("name") or "").strip() or "未命名工作区"
+    ws = {
+        "id": uuid.uuid4().hex[:12],
+        "name": name,
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
+    wss = _load_workspaces()
+    wss.append(ws)
+    _save_workspaces(wss)
+    return {"ok": True, "workspace": {"id": ws["id"], "name": ws["name"]}}
+
+
+@app.post("/api/workspaces/{ws_id}/rename")
+async def rename_workspace(ws_id: str, req: Request) -> dict[str, Any]:
+    wss = _load_workspaces()
+    ws = _find_workspace(ws_id)
+    if not ws:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    name = (body.get("name") or "").strip()
+    if not name:
+        return JSONResponse({"ok": False, "error": "名称为空"}, status_code=400)
+    ws["name"] = name
+    ws["updated_at"] = time.time()
+    _save_workspaces(wss)
+    return {"ok": True}
+
+
+@app.delete("/api/workspaces/{ws_id}")
+def delete_workspace(ws_id: str) -> dict[str, Any]:
+    wss = _load_workspaces()
+    ws = _find_workspace(ws_id)
+    if not ws:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    if wss and ws_id == wss[0]["id"]:
+        return JSONResponse({"ok": False, "error": "默认工作区不可删除"}, status_code=400)
+    for p in list(CONV_DIR.glob("*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if d.get("workspace_id") == ws_id:
+                p.unlink()
+        except Exception:
+            continue
+    wss = [w for w in wss if w["id"] != ws_id]
+    _save_workspaces(wss)
+    return {"ok": True}
+
+
+# ---------- 知识库 RAG ----------
+@app.get("/api/rag/documents")
+def rag_documents(workspace_id: Optional[str] = None) -> dict[str, Any]:
+    wid = workspace_id or _default_workspace()["id"]
+    return {"items": rag_store.list_documents(wid)}
+
+
+@app.post("/api/rag/upload")
+async def rag_upload(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    wid = body.get("workspace_id") or _default_workspace()["id"]
+    filename = (body.get("filename") or "").strip()
+    b64 = body.get("content_base64") or ""
+    tags = body.get("tags") or []
+    if not filename or not b64:
+        return JSONResponse({"ok": False, "error": "缺少文件内容"}, status_code=400)
+    try:
+        data = base64.b64decode(b64)
+        info = rag_store.add_document(wid, filename, data, tags=tags)
+        return {"ok": True, "document": info}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/rag/batch-upload")
+async def rag_batch_upload(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    wid = body.get("workspace_id") or _default_workspace()["id"]
+    files = body.get("files") or []
+    results: list[dict[str, Any]] = []
+    ok_count = 0
+    for item in files:
+        filename = (item.get("filename") or "").strip()
+        b64 = item.get("content_base64") or ""
+        if not filename or not b64:
+            results.append({"filename": filename, "ok": False, "error": "缺少文件内容"})
+            continue
+        try:
+            data = base64.b64decode(b64)
+            info = rag_store.add_document(wid, filename, data, tags=item.get("tags") or [])
+            ok_count += 1
+            results.append({"filename": filename, "ok": True, "chunk_count": info.get("chunk_count")})
+        except Exception as exc:
+            results.append({"filename": filename, "ok": False, "error": str(exc)})
+    return {"ok": True, "ok_count": ok_count, "fail_count": len(results) - ok_count, "results": results}
+
+
+@app.post("/api/rag/import-package")
+async def rag_import_package(
+    file: UploadFile = File(...),
+    workspace_id: Optional[str] = None,
+) -> dict[str, Any]:
+    wid = workspace_id or _default_workspace()["id"]
+    data = await file.read()
+    try:
+        info = rag_store.import_package(wid, data)
+        return {"ok": True, **info}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/export-draft")
+async def export_draft(req: Request) -> Response:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    title = (body.get("title") or "").strip() or "成稿"
+    text = (body.get("text") or "").strip()
+    kind = body.get("kind") or "docx"
+    if not text:
+        return JSONResponse({"ok": False, "error": "成稿内容为空"}, status_code=400)
+    if kind not in draft_store.FORMATS:
+        return JSONResponse({"ok": False, "error": "未知导出格式"}, status_code=400)
+    try:
+        info = draft_store.export_draft(title, text, kind)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    fallback = f"draft.{info['ext']}"
+    headers = {
+        "Content-Disposition": (
+            f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(info['filename'])}"
+        )
+    }
+    return Response(content=info["body"], media_type=info["media"], headers=headers)
+
+
+@app.delete("/api/rag/documents/{doc_id}")
+def rag_delete(doc_id: str, workspace_id: Optional[str] = None) -> dict[str, Any]:
+    wid = workspace_id or _default_workspace()["id"]
+    ok = rag_store.delete_document(wid, doc_id)
+    return {"ok": ok}
+
+
+@app.put("/api/rag/documents/{doc_id}/tags")
+async def rag_update_tags(doc_id: str, req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    wid = body.get("workspace_id") or _default_workspace()["id"]
+    tags = body.get("tags") or []
+    ok = rag_store.update_tags(wid, doc_id, tags)
+    return {"ok": ok, "tags": tags}
+
+
+@app.post("/api/rag/documents/{doc_id}/reindex")
+async def rag_reindex(doc_id: str, req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    wid = body.get("workspace_id") or _default_workspace()["id"]
+    b64 = body.get("content_base64") or ""
+    filename = (body.get("filename") or "").strip() or None
+    tags = body.get("tags")
+    try:
+        if b64:
+            data = base64.b64decode(b64)
+        else:
+            docs = rag_store.list_documents(wid)
+            target = next((d for d in docs if d.get("doc_id") == doc_id), None)
+            if not target:
+                return JSONResponse({"ok": False, "error": "文档不存在"}, status_code=404)
+            name = target.get("name")
+            p = file_tools.safe_path(name)
+            if not p.exists():
+                return JSONResponse({"ok": False, "error": "未找到本地文件副本，请重新上传文件"}, status_code=400)
+            data = p.read_bytes()
+            filename = filename or name
+        info = rag_store.reindex_document(wid, doc_id, data, filename=filename, tags=tags)
+        return {"ok": True, "document": info}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.get("/api/memories")
+def list_memories() -> dict[str, Any]:
+    return {"ok": True, "items": memory_store.list_memories()}
+
+
+@app.post("/api/memories")
+async def add_memory(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    content = (body.get("content") or "").strip()
+    category = (body.get("category") or "fact").strip()
+    try:
+        info = memory_store.add_memory(content, category=category)
+        return {"ok": True, "memory": info}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.delete("/api/memories/{mem_id}")
+def delete_memory(mem_id: str) -> dict[str, Any]:
+    ok = memory_store.delete_memory(mem_id)
+    return {"ok": ok}
+
+
+@app.get("/api/asr/status")
+def asr_status() -> dict[str, Any]:
+    asr_cfg = config.get("asr") or {}
+    return {"ok": True, **asr_store.status(asr_cfg.get("model_path", ""))}
+
+
+@app.post("/api/asr/transcribe")
+async def asr_transcribe(file: UploadFile = File(...)) -> dict[str, Any]:
+    asr_cfg = config.get("asr") or {}
+    audio = await file.read()
+    try:
+        result = asr_store.transcribe(
+            audio,
+            model_path=asr_cfg.get("model_path", ""),
+            language=asr_cfg.get("language", "auto"),
+        )
+        return {"ok": True, **result}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.get("/api/rag/config")
+def rag_get_config() -> dict[str, Any]:
+    rag = config.get("rag") or {}
+    return {
+        "ok": True,
+        "chunk_size": int(rag.get("chunk_size", 480)),
+        "chunk_overlap": int(rag.get("chunk_overlap", 64)),
+        "top_k": int(rag.get("top_k", 5)),
+        "score_threshold": float(rag.get("score_threshold", 0.0)),
+    }
+
+
+@app.post("/api/rag/config")
+async def rag_save_config(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    size = int(body.get("chunk_size", 480))
+    overlap = int(body.get("chunk_overlap", 64))
+    top_k = int(body.get("top_k", 5))
+    threshold = float(body.get("score_threshold", 0.0))
+    size = min(4096, max(64, size))
+    overlap = max(0, min(overlap, size - 1))
+    top_k = min(20, max(1, top_k))
+    threshold = min(1.0, max(0.0, threshold))
+    config["rag"] = {
+        "chunk_size": size,
+        "chunk_overlap": overlap,
+        "top_k": top_k,
+        "score_threshold": threshold,
+    }
+    save_config(config)
+    return {
+        "ok": True,
+        "chunk_size": size,
+        "chunk_overlap": overlap,
+        "top_k": top_k,
+        "score_threshold": threshold,
+    }
+
+
+@app.post("/api/rag/search")
+async def rag_search(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    wid = body.get("workspace_id") or _default_workspace()["id"]
+    query = (body.get("query") or "").strip()
+    top_k = int(body.get("top_k") or 5)
+    return {"items": rag_store.search(wid, query, top_k)}
+
+
+# ---------- 离线工具：翻译 / 摘要 / 模板 / 打包迁移 ----------
+@app.post("/api/translate")
+async def translate_text(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    text = (body.get("text") or "").strip()
+    target = (body.get("target") or "zh").strip().lower()
+    if target not in ("zh", "en"):
+        target = "zh"
+    if not text:
+        return JSONResponse({"ok": False, "error": "缺少待翻译文本"}, status_code=400)
+    if not engine.is_loaded():
+        engine.load(_active_model_cfg())
+    lang = "中文" if target == "zh" else "英文"
+    sys_prompt = (
+        f"你是专业翻译。把用户给定内容翻译成{lang}，只输出译文本身，"
+        "不要解释、不要复述原文；人名、品牌、专业术语采用通行译法。"
+    )
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": text},
+    ]
+    settings = {**config["defaults"]}
+    translation = clean_think(engine.chat(messages, settings))
+    return {"ok": True, "translation": translation, "target": target}
+
+
+@app.post("/api/summarize")
+async def summarize_text(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    text = (body.get("text") or "").strip()
+    if not text:
+        return JSONResponse({"ok": False, "error": "缺少待总结文本"}, status_code=400)
+    presets = config.get("prompt_presets", [])
+    sys_prompt = next((p.get("prompt", "") for p in presets if p.get("id") == "summarizer"), "")
+    if not sys_prompt:
+        sys_prompt = "提炼长文要点：先给一句话结论，再分条列出；区分事实与推断，不补充资料外内容。"
+    if not engine.is_loaded():
+        engine.load(_active_model_cfg())
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": text},
+    ]
+    settings = {**config["defaults"]}
+    summary = clean_think(engine.chat(messages, settings))
+    return {"ok": True, "summary": summary}
+
+
+@app.get("/api/templates")
+def list_templates() -> dict[str, Any]:
+    return {"templates": config.get("templates", [])}
+
+
+# ---------- 角色预设自助管理 ----------
+@app.get("/api/presets")
+def list_presets() -> dict[str, Any]:
+    return {"ok": True, "items": config.get("prompt_presets", [])}
+
+
+@app.post("/api/presets")
+async def add_preset(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    name = (body.get("name") or "").strip()
+    prompt = (body.get("prompt") or "").strip()
+    if not name or not prompt:
+        return JSONResponse({"ok": False, "error": "预设名称与内容不能为空"}, status_code=400)
+    presets = config.setdefault("prompt_presets", [])
+    pid = uuid.uuid4().hex[:8]
+    presets.append({"id": pid, "name": name, "prompt": prompt})
+    save_config(config)
+    return {"ok": True, "preset": {"id": pid, "name": name, "prompt": prompt}}
+
+
+@app.put("/api/presets/{pid}")
+async def update_preset(pid: str, req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    name = (body.get("name") or "").strip()
+    prompt = (body.get("prompt") or "").strip()
+    if not name or not prompt:
+        return JSONResponse({"ok": False, "error": "预设名称与内容不能为空"}, status_code=400)
+    presets = config.get("prompt_presets", [])
+    target = next((p for p in presets if p.get("id") == pid), None)
+    if not target:
+        return JSONResponse({"ok": False, "error": "预设不存在"}, status_code=404)
+    target["name"] = name
+    target["prompt"] = prompt
+    save_config(config)
+    return {"ok": True, "preset": target}
+
+
+@app.delete("/api/presets/{pid}")
+def delete_preset(pid: str) -> dict[str, Any]:
+    presets = config.get("prompt_presets", [])
+    before = len(presets)
+    config["prompt_presets"] = [p for p in presets if p.get("id") != pid]
+    save_config(config)
+    return {"ok": len(config["prompt_presets"]) < before}
+
+
+@app.get("/api/export-package")
+def export_package() -> Response:
+    buf = io.BytesIO()
+    roots = ["conversations", "rag", "files", "memory"]
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel_root in roots:
+            root = BASE_DIR / rel_root
+            if not root.exists():
+                continue
+            for f in root.rglob("*"):
+                if f.is_file() and "__pycache__" not in f.parts:
+                    zf.write(f, f.relative_to(BASE_DIR).as_posix())
+        for extra in ("config.json", "workspaces.json"):
+            ep = BASE_DIR / extra
+            if ep.exists():
+                zf.write(ep, extra)
+    buf.seek(0)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    filename = f"pighoush-chat-package_{stamp}.zip"
+    headers = {
+        "Content-Disposition": (
+            f"attachment; filename=\"pighoush-chat-package.zip\"; filename*=UTF-8''{quote(filename)}"
+        )
+    }
+    return Response(content=buf.getvalue(), media_type="application/zip", headers=headers)
+
+
+# ---------- 可读写文件（files/ 目录） ----------
+@app.get("/api/files")
+def list_files() -> dict[str, Any]:
+    return file_tools.list_dir("")
+
+
+@app.get("/api/files/{name}/read")
+def read_file_content(name: str) -> dict[str, Any]:
+    try:
+        result = file_tools.read_file(name)
+        return {"ok": True, "name": name, "content": result.get("content", "")}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/files/upload")
+async def upload_file(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    filename = (body.get("filename") or "").strip()
+    b64 = body.get("content_base64") or ""
+    to_rag = bool(body.get("to_rag", False))
+    wid = body.get("workspace_id") or _default_workspace()["id"]
+    if not filename or not b64:
+        return JSONResponse({"ok": False, "error": "缺少文件内容"}, status_code=400)
+    try:
+        data = base64.b64decode(b64)
+        info = file_tools.save_upload(filename, data)
+        rag_info = None
+        rag_warning = None
+        if to_rag:
+            try:
+                rag_info = rag_store.add_document(wid, filename, data, tags=body.get("tags") or [])
+            except Exception as rag_exc:  # 入库失败不阻断文件保存
+                rag_warning = str(rag_exc)
+        return {"ok": True, "file": info, "rag": rag_info, "rag_warning": rag_warning}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.delete("/api/files/{name}")
+def delete_file(name: str) -> dict[str, Any]:
+    try:
+        result = file_tools.delete_file(name)
+        return {"ok": result["deleted"], "result": result}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+# ---------- Agent 工具 ----------
+_TOOLCALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+
+def _infer_tool_name(obj: dict[str, Any]) -> tuple[Optional[str], dict[str, Any]]:
+    """裸 JSON 缺 name 时，按参数键反推工具名与参数。"""
+    if not isinstance(obj, dict):
+        return None, {}
+    if obj.get("name"):
+        return obj["name"], obj.get("arguments") or {}
+    keys = set(obj.keys())
+    if {"path", "content"} <= keys:
+        return "write_file", obj
+    if "path" in keys:
+        return "read_file", obj
+    if "query" in keys:
+        return "web_search", obj
+    return None, obj
+
+
+def _extract_text_tool_calls(content: str) -> tuple[list[dict[str, Any]], str]:
+    """兜底：本地模型常把工具调用写进文本 `<tool_call>{...}</tool_call>`，解析成伪 tool_calls。
+
+    兼容三种写法：带 <tool_call> 标签；裸 JSON 且含 name；裸 JSON 仅含参数（按键反推）。
+    返回 (tool_calls, 剥离调用块后的剩余文本)。
+    """
+    calls: list[dict[str, Any]] = []
+    if not content:
+        return calls, content or ""
+    blocks = _TOOLCALL_RE.findall(content)
+    remainder = _TOOLCALL_RE.sub("", content).strip()
+    for block in blocks:
+        try:
+            obj = json.loads(block)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("name"):
+            args = obj.get("arguments") or {}
+            calls.append({
+                "id": uuid.uuid4().hex[:8],
+                "type": "function",
+                "function": {
+                    "name": obj["name"],
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            })
+    # 无标签块时，尝试把整段文本当作裸 JSON 解析（弱模型常省略标签与 name）
+    if not calls:
+        try:
+            obj = json.loads(remainder)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            tname, args = _infer_tool_name(obj)
+            if tname:
+                calls.append({
+                    "id": uuid.uuid4().hex[:8],
+                    "type": "function",
+                    "function": {
+                        "name": tname,
+                        "arguments": json.dumps(args, ensure_ascii=False),
+                    },
+                })
+                remainder = ""
+    return calls, remainder
+
+
+def _local_tool_guidance(defs: list[dict[str, Any]]) -> str:
+    """为本地 GGUF 模型生成工具调用引导（文本兜底式 function calling）。
+
+    本地模型不产出原生 OpenAI tool_calls，这里把工具清单与
+    `<tool_call>` 输出格式写进 system，配合 _extract_text_tool_calls 兜底解析。
+    """
+    if not defs:
+        return ""
+    lines: list[str] = ["你可以在需要时调用下列工具获取信息或操作文件。可用工具："]
+    for d in defs:
+        name = d.get("name", "")
+        desc = (d.get("description", "") or "").rstrip("。.")
+        props = (d.get("parameters") or {}).get("properties") or {}
+        arg_desc = [f'"{p}": "{(pdef or {}).get("description", "")}"' for p, pdef in props.items()]
+        args_str = ", ".join(arg_desc) if arg_desc else "无参数"
+        lines.append(f"- {name}：{desc}。参数：{{{args_str}}}")
+    lines += [
+        "",
+        "调用规则：",
+        "1. 问题需要联网资料、查阅知识库或读写文件时，先调用对应工具；不依赖工具的问题直接回答。",
+        "2. 需要调用工具时，本轮只输出一个调用块，不要附带其他解释；name 必须填写工具名，不能省略，格式严格为：",
+        '<tool_call>{"name": "工具名", "arguments": {"参数名": "参数值"}}</tool_call>',
+        "   示例：<tool_call>{\"name\": \"web_search\", \"arguments\": {\"query\": \"佛山今天天气\"}}</tool_call>",
+        "3. 工具结果返回后，再依据结果用中文回答用户；不要编造工具结果。",
+    ]
+    return "\n".join(lines)
+
+
+@app.get("/api/agent/tools")
+def agent_tools() -> dict[str, Any]:
+    return {"items": tools.list_tool_definitions()}
+
+
+@app.post("/api/agent/run-tool")
+async def agent_run_tool(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    name = body.get("tool") or ""
+    arguments = body.get("arguments") or {}
+    confirmed = bool(body.get("confirmed", False))
+    wid = body.get("workspace_id") or _default_workspace()["id"]
+    if not name:
+        return JSONResponse({"ok": False, "error": "缺少工具名"}, status_code=400)
+    try:
+        result = tools.execute_tool(name, arguments, wid, confirmed)
+        return {"ok": True, "result": result}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/conversations")
+async def create_conversation(req: Request) -> dict[str, Any]:
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    title = (body.get("title") or "新对话").strip() or "新对话"
+    data = new_conversation(title, body.get("workspace_id"))
+    return data
+
+
+@app.get("/api/conversations")
+def conversations(workspace_id: Optional[str] = None) -> dict[str, Any]:
+    return {"items": list_conversations(workspace_id)}
+
+
+@app.get("/api/conversations/{conv_id}")
+def conversation_detail(conv_id: str) -> Any:
+    data = get_conversation(conv_id)
+    return data if data else JSONResponse({"error": "会话不存在"}, status_code=404)
+
+
+@app.delete("/api/conversations/{conv_id}")
+def delete_conversation(conv_id: str) -> dict[str, Any]:
+    p = _conv_path(conv_id)
+    if p.exists():
+        p.unlink()
+    return {"ok": True}
+
+
+def _safe_file_name(title: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|]', "_", (title or "对话")).strip()
+    return name or "对话"
+
+
+def _conversation_to_text(data: dict[str, Any]) -> str:
+    lines = [
+        f"标题：{data.get('title', '新对话')}",
+        f"导出时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+    ]
+    for m in data.get("messages", []):
+        role = "我" if m.get("role") == "user" else "AI"
+        lines.append(f"【{role}】")
+        lines.append(m.get("content", "") or "")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _conv_has_images(data: dict[str, Any]) -> bool:
+    return any(m.get("images") for m in data.get("messages", []))
+
+
+def _build_docx(data: dict[str, Any]) -> bytes:
+    import base64
+    import io
+    from docx import Document
+    from docx.oxml.ns import qn
+    from docx.shared import Inches, Pt
+
+    doc = Document()
+    normal = doc.styles["Normal"]
+    normal.font.name = "Microsoft YaHei"
+    normal.font.size = Pt(10.5)
+    normal.element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
+
+    doc.add_heading(data.get("title", "新对话"), level=1)
+    doc.add_paragraph(f"导出时间：{time.strftime('%Y-%m-%d %H:%M:%S')}")
+
+    for m in data.get("messages", []):
+        role = "我" if m.get("role") == "user" else "AI"
+        doc.add_paragraph(f"【{role}】")
+        if m.get("content"):
+            doc.add_paragraph(m["content"])
+        for uri in (m.get("images") or []):
+            try:
+                _, _, b64 = str(uri).partition(",")
+                raw = base64.b64decode(b64)
+                doc.add_picture(io.BytesIO(raw), width=Inches(4.5))
+            except Exception:
+                doc.add_paragraph("[图片]")
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+@app.get("/api/conversations/{conv_id}/export")
+def export_conversation(conv_id: str, format: str = "auto") -> Response:
+    data = get_conversation(conv_id)
+    if not data:
+        return JSONResponse({"error": "会话不存在"}, status_code=404)
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    base = f"{_safe_file_name(data.get('title'))}_{stamp}"
+    has_img = _conv_has_images(data)
+
+    if format == "json":
+        body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        filename = f"{base}.json"
+        media = "application/json; charset=utf-8"
+        ext = "json"
+    elif format == "docx" or (format == "auto" and has_img):
+        body = _build_docx(data)
+        filename = f"{base}.docx"
+        media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ext = "docx"
+    else:
+        body = _conversation_to_text(data).encode("utf-8")
+        filename = f"{base}.txt"
+        media = "text/plain; charset=utf-8"
+        ext = "txt"
+
+    fallback = f"conversation_{conv_id}.{ext}"
+    headers = {
+        "Content-Disposition": (
+            f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename)}"
+        )
+    }
+    return Response(content=body, media_type=media, headers=headers)
+
+
+@app.post("/api/model/reload")
+def reload_model() -> dict[str, Any]:
+    try:
+        engine.load(_active_model_cfg())
+        return {"ok": True, "engine": engine.status()}
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/model/unload")
+def unload_model() -> dict[str, Any]:
+    try:
+        engine.unload()
+        return {"ok": True, "engine": engine.status()}
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(req: Request) -> StreamingResponse:
+    body = await req.json()
+    conv_id = body.get("conversation_id")
+    message = (body.get("message") or "").strip()
+    raw_images = body.get("images") or []
+    override = body.get("settings") or {}
+    ws_id = body.get("workspace_id")
+    quoted = body.get("quoted") or None
+
+    conv = get_conversation(conv_id) if conv_id else None
+    if conv is None:
+        conv = new_conversation(message[:20] or "新对话", ws_id)
+
+    defaults = config["defaults"]
+    settings = {**defaults, **override}
+
+    active_cfg = _active_model_cfg()
+    vision = bool(active_cfg.get("vision"))
+
+    # 压缩并落盘本次图片（纯文字模型不收图）
+    max_edge = int(settings.get("max_image_edge", 1024))
+    images: list[str] = []
+    if vision:
+        for uri in raw_images:
+            try:
+                images.append(encode_image_data_uri(uri, max_edge))
+            except Exception:
+                continue
+
+    history = conv.get("messages", [])
+    # 纯文字模型：剥离历史消息里的图片，只保留文字
+    history_for_model = history if vision else [
+        {**m, "images": []} for m in history
+    ]
+
+    # 知识库 RAG：检索当前工作区相关片段，拼入系统提示词
+    use_rag = bool(body.get("use_rag", True))
+    rag_context = ""
+    rag_sources: list[dict[str, Any]] = []
+    if use_rag and ws_id and rag_store.workspace_has_knowledge(ws_id):
+        _rag_cfg = config.get("rag") or {}
+        _rag_top_k = int(_rag_cfg.get("top_k", 5))
+        _rag_threshold = float(_rag_cfg.get("score_threshold", 0.0))
+        hits = rag_store.search(ws_id, message, top_k=_rag_top_k, score_threshold=_rag_threshold)
+        if hits:
+            rag_context = "\n".join(f"【{h['doc_name']}】{h['text']}" for h in hits)
+            seen: set[str] = set()
+            for h in hits:
+                if h["doc_name"] in seen:
+                    continue
+                seen.add(h["doc_name"])
+                rag_sources.append({
+                    "doc_name": h["doc_name"],
+                    "chunk_id": h["chunk_id"],
+                    "chunk_index": h["chunk_index"],
+                    "score": h["score"],
+                    "preview": h["text"][:120],
+                    "text": h["text"],
+                })
+
+    # 长期记忆：召回相关背景 / 偏好，拼入系统提示词
+    use_memory = bool(body.get("use_memory", True))
+    memory_context = ""
+    if use_memory and memory_store.has_memory():
+        mem_hits = memory_store.search(message, top_k=5)
+        if mem_hits:
+            memory_context = "\n".join(f"· {h['content']}" for h in mem_hits)
+
+    def sse_gen():
+        try:
+            # 本地离线模式：拦截云端模型调用，不发起任何外网请求
+            if _is_local_mode() and (active_cfg.get("provider") or "local").lower() == "openai_compatible":
+                yield f"data: {json.dumps({'type': 'error', 'error': '当前为本地离线模式，已禁止调用云端模型；请先切回在线模式或选用本地模型。'}, ensure_ascii=False)}\n\n"
+                return
+
+            # 确保模型已加载（预加载未完成时在此阻塞等待）
+            if not engine.is_loaded():
+                engine.load(_active_model_cfg())
+
+            if rag_sources:
+                yield f"data: {json.dumps({'type': 'sources', 'sources': rag_sources, 'query': message}, ensure_ascii=False)}\n\n"
+
+            use_tools = bool(body.get("use_tools", True))
+            local_only = bool(body.get("local_only", False)) or _is_local_mode()
+            online = _reachable_online()
+            _all_raw = tools.list_tool_definitions() if use_tools else []
+            # 离线环境或本地优先模式：剔除联网工具，只保留知识库/文件等本地工具
+            if local_only or not online:
+                tool_defs_raw = [d for d in _all_raw if d.get("name") not in _WEB_TOOLS]
+            else:
+                tool_defs_raw = _all_raw
+            tool_defs = [{"type": "function", "function": d} for d in tool_defs_raw]
+            confirm_names = {
+                d["name"] for d in tool_defs_raw if d.get("needs_confirm")
+            }
+            is_cloud = (active_cfg.get("provider") or "local").lower() == "openai_compatible"
+
+            trimmed = _trim_history_by_rounds(history_for_model, settings.get("max_rounds", 100))
+            sys_prompt = settings.get("system_prompt", "") or ""
+            if rag_context:
+                sys_prompt = (sys_prompt + "\n\n参考资料（来自知识库，优先依据以下内容回答）：\n" + rag_context).strip()
+            if memory_context:
+                sys_prompt = (sys_prompt + "\n\n用户长期记忆（以下为用户此前交代过的背景、项目设定与偏好，回答时结合使用）：\n" + memory_context).strip()
+            # 本地模型：把工具清单与 <tool_call> 格式写进 system，走文本兜底解析；
+            # 云端模型保留原生 tools 调用，不注入这段文本引导。
+            if use_tools and not is_cloud and tool_defs_raw:
+                guidance = _local_tool_guidance(tool_defs_raw)
+                sys_prompt = (sys_prompt + "\n\n" + guidance).strip()
+            # 按 token 预算二次裁剪历史：避免系统提示 + 历史 + 本次输入撞 n_ctx 上限，
+            # 超预算从最旧一轮剔除；预留 max_tokens 给本次回答。
+            n_ctx = int(active_cfg.get("n_ctx", 8192))
+            max_tokens = int(settings.get("max_tokens", 4096))
+            trimmed = trim_history_to_budget(
+                engine, trimmed, sys_prompt, message, max_tokens, n_ctx
+            )
+            # 引用锚点：被回看的历史消息补回本次上下文（去重），并在系统提示标注，
+            # 避免长对话裁剪后被引用话题丢失。
+            if isinstance(quoted, dict):
+                q_role = quoted.get("role")
+                q_content = (quoted.get("content") or "").strip()
+                q_images = quoted.get("images") or []
+                if q_role in ("user", "assistant") and q_content:
+                    already = any(
+                        m.get("role") == q_role
+                        and (m.get("content") or "").strip() == q_content
+                        for m in trimmed
+                    )
+                    if not already:
+                        trimmed.append({"role": q_role, "content": q_content, "images": q_images})
+                    q_label = "用户提问" if q_role == "user" else "你的回答"
+                    sys_prompt = (
+                        sys_prompt + f"\n\n用户本轮正在回看此前一条对话（{q_label}）：\n"
+                        + q_content + "\n请结合这条上下文回答。"
+                    ).strip()
+            messages = build_messages(
+                sys_prompt,
+                trimmed,
+                message,
+                images,
+                max_edge,
+            )
+            answer = ""
+
+            if tool_defs:
+                # ---- Agent 工具调用编排（非流式循环，最多 3 轮）----
+                cur = list(messages)
+                agent_ok = True
+                answer_parts: list[str] = []
+                tool_fallback = ""  # 工具参数里携带的可展示正文（如 write_file.content）
+                try:
+                    for _ in range(3):
+                        msg = engine.complete(cur, settings, tool_defs)
+                        tool_calls = msg.get("tool_calls") or []
+                        content = msg.get("content") or ""
+                        if not tool_calls:
+                            # 兜底：解析模型写进文本的 <tool_call> 块
+                            tool_calls, content = _extract_text_tool_calls(content)
+                        if not tool_calls:
+                            answer = content
+                            break
+                        # 工具调用轮：剥离调用块后，把可见正文累积下来，避免收尾丢文本
+                        _, remainder = _extract_text_tool_calls(content)
+                        if remainder.strip():
+                            answer_parts.append(remainder.strip())
+                        # 回填本轮 assistant 消息
+                        if is_cloud:
+                            cur.append({
+                                "role": "assistant",
+                                "content": content or None,
+                                "tool_calls": tool_calls,
+                            })
+                        else:
+                            # 本地模型：模板只认 system/user/assistant，不带伪 tool_calls
+                            cur.append({"role": "assistant", "content": content or ""})
+                        for tc in tool_calls:
+                            fn = tc.get("function") or {}
+                            tname = fn.get("name", "")
+                            raw_args = fn.get("arguments") or "{}"
+                            try:
+                                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                            except Exception:
+                                args = {}
+                            # 记录工具参数里携带的正文（write_file.content / text / prompt 等），
+                            # 模型常把要回答用户的内容塞进工具参数，收尾可见文本为空时据此回填。
+                            for _k in ("content", "text", "prompt", "query"):
+                                _v = args.get(_k)
+                                if isinstance(_v, str) and _v.strip():
+                                    tool_fallback = _v.strip()
+                                    break
+                            need_confirm = tname in confirm_names
+                            try:
+                                result = tools.execute_tool(
+                                    tname, args, ws_id, confirmed=not need_confirm
+                                )
+                                tool_text = json.dumps(result, ensure_ascii=False)
+                            except Exception as exc:  # noqa: BLE001
+                                result = {}
+                                if tname in _WEB_TOOLS:
+                                    # 联网不可用/无结果：静默回退本地资料，不把错误抛给整段编排
+                                    tool_text = "联网搜索不可用或未返回结果；请依据已有知识库和本地资料回答，不要编造外部信息。"
+                                else:
+                                    tool_text = f"工具执行失败：{exc}"
+                            if is_cloud:
+                                cur.append({
+                                    "role": "tool",
+                                    "tool_call_id": tc.get("id", ""),
+                                    "name": tname,
+                                    "content": tool_text,
+                                })
+                            else:
+                                # 本地：工具结果作为 user 观察消息回灌
+                                cur.append({
+                                    "role": "user",
+                                    "content": f"【工具 {tname} 返回】\n{tool_text}",
+                                })
+                            if need_confirm:
+                                yield f"data: {json.dumps({'type': 'confirm', 'tool': tname, 'arguments': args, 'path': result.get('path'), 'preview': result.get('preview'), 'exists': result.get('exists')}, ensure_ascii=False)}\n\n"
+                            else:
+                                yield f"data: {json.dumps({'type': 'tool', 'tool': tname, 'arguments': args}, ensure_ascii=False)}\n\n"
+                    else:
+                        # 轮次用尽，再取一次最终回答
+                        msg = engine.complete(cur, settings, tool_defs)
+                        answer = msg.get("content") or ""
+                        # 收尾仍无可见文本时，依次回退：工具轮累积正文 → 工具参数携带正文
+                        if not answer.strip():
+                            if answer_parts:
+                                answer = "\n".join(answer_parts)
+                            elif tool_fallback:
+                                answer = tool_fallback
+                except Exception as exc:  # noqa: BLE001
+                    # 工具调用不被模型支持或出错，回退普通流式对话
+                    agent_ok = False
+                    last_agent_error = str(exc)
+
+                if not agent_ok:
+                    collected: list[str] = []
+                    for delta in engine.chat_stream(messages, settings):
+                        collected.append(delta)
+                        yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
+                    answer = clean_think("".join(collected))
+                else:
+                    answer = clean_think(answer)
+                    if answer:
+                        yield f"data: {json.dumps({'type': 'delta', 'text': answer}, ensure_ascii=False)}\n\n"
+            else:
+                # ---- 普通流式对话 ----
+                collected: list[str] = []
+                for delta in engine.chat_stream(messages, settings):
+                    collected.append(delta)
+                    yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
+                answer = clean_think("".join(collected))
+
+            # 偶发空生成兜底：模型首轮 EOS / 上下文错位，或弱模型把正文包进工具调用块时，
+            # 重建上下文普通流式重试一次；重试内容逐条下发给前端。
+            if not answer.strip():
+                retry_cols: list[str] = []
+                for delta in engine.chat_stream(messages, settings):
+                    retry_cols.append(delta)
+                    yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
+                retry_raw = "".join(retry_cols)
+                retry_calls, retry_remainder = _extract_text_tool_calls(retry_raw)
+                if retry_remainder.strip():
+                    answer = clean_think(retry_remainder)
+                elif retry_calls:
+                    # 正文被塞进工具参数（如 write_file.content）：从可展示字段回填
+                    for tc in retry_calls:
+                        fn = tc.get("function") or {}
+                        try:
+                            retry_args = json.loads(fn.get("arguments") or "{}")
+                        except Exception:
+                            retry_args = {}
+                        for _k in ("content", "text", "prompt", "query"):
+                            _v = retry_args.get(_k)
+                            if isinstance(_v, str) and _v.strip():
+                                answer = _v.strip()
+                                break
+                        if answer:
+                            break
+                else:
+                    answer = clean_think(retry_raw)
+
+            # 重试后仍为空：向前端显式报错，不写入空白助手消息污染历史
+            if not answer.strip():
+                yield f"data: {json.dumps({'type': 'error', 'error': '模型未生成有效内容，请调整问题后重试。'}, ensure_ascii=False)}\n\n"
+                return
+
+            # 落盘本轮
+            now = time.time()
+            history.append({"role": "user", "content": message, "images": images})
+            history.append({"role": "assistant", "content": answer, "images": []})
+            conv["messages"] = history
+            conv["updated_at"] = now
+            if not conv.get("title") or conv["title"] == "新对话":
+                conv["title"] = (message[:20] or "新对话")
+            save_conversation(conv)
+
+            # 推荐追问：基于本轮对话轻量生成最多 3 个简短追问；失败静默，不阻断主回答。
+            followups: list[str] = []
+            try:
+                fu_settings = dict(settings)
+                fu_settings["max_tokens"] = 64
+                fu_messages = list(messages)
+                # 补入本轮助手回答，模型才能基于完整对话出追问，而不是继续作答
+                fu_messages.append({"role": "assistant", "content": answer})
+                fu_sys = ("根据以上这段对话，替用户想 3 个可以继续追问的简短问题，"
+                          "每行一个，不要编号、不要解释、不要重复原话。")
+                for _m in fu_messages:
+                    if _m.get("role") == "system":
+                        _m["content"] = (_m.get("content") or "") + "\n\n" + fu_sys
+                        break
+                fu_raw = engine.chat(fu_messages, fu_settings)
+                cands: list[str] = []
+                for line in clean_think(fu_raw).splitlines():
+                    t = line.strip().lstrip("0123456789.、-）)# ").strip()
+                    if t and t not in cands:
+                        cands.append(t[:40])
+                questions = [c for c in cands if ("？" in c or "?" in c)]
+                followups = questions[:3]
+            except Exception:
+                followups = []
+
+            yield f"data: {json.dumps({'type': 'done', 'message': {'role': 'assistant', 'content': answer}}, ensure_ascii=False)}\n\n"
+            if followups:
+                yield f"data: {json.dumps({'type': 'followups', 'items': followups}, ensure_ascii=False)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(sse_gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def main() -> None:
+    import uvicorn
+    uvicorn.run(app, host=config["host"], port=int(config["port"]), log_level="info")
+
+
+if __name__ == "__main__":
+    main()
