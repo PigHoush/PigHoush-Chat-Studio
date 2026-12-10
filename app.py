@@ -50,6 +50,9 @@ WEB_DIR = BASE_DIR / "web"
 CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
+# 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
+APP_VERSION = "0.5.9"
+
 engine = Engine()
 _lock = threading.Lock()
 
@@ -383,6 +386,7 @@ def index() -> str:
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {
+        "version": APP_VERSION,
         "engine": engine.status(),
         "online": _reachable_online(),
         "network_mode": _network_mode(),
@@ -1262,14 +1266,21 @@ _BAD_CALL = "__bad_tool_call__"
 _IMG_URL_RE = re.compile(
     r"https?://[^\s\"'<>|]+?\.(?:png|jpe?g|webp|gif|bmp)(?:\?[^\s\"'<>|]*)?", re.I
 )
+# 音频 / 视频产物：TTS、配音、渲染工具返回的可播地址走这两条
+_AUDIO_URL_RE = re.compile(
+    r"https?://[^\s\"'<>|]+?\.(?:wav|mp3|m4a|aac|ogg|oga|flac)(?:\?[^\s\"'<>|]*)?", re.I
+)
+_VIDEO_URL_RE = re.compile(
+    r"https?://[^\s\"'<>|]+?\.(?:mp4|webm|mov|m4v|mkv)(?:\?[^\s\"'<>|]*)?", re.I
+)
 
 
-def _extract_image_urls(result: Any, limit: int = 8) -> list[str]:
-    """从工具返回值里挑出能直接在对话里显示的图片 URL。
+def _scan_urls(value: Any, pattern: "re.Pattern[str]", limit: int = 8) -> list[str]:
+    """在工具返回值里全文扫描指定扩展名的 URL。
 
     工具普遍返回一段文本（"已生成 1 张…路径…"），所以这里是全文扫描而不是整串匹配。
     只认 http(s)：页面本身是 http 打开的，浏览器不允许它去读 file:// 本地路径，
-    MCP server 想让图显示出来，就得在返回里带一个能访问的地址。
+    MCP server 想让产物显示出来，就得在返回里带一个能访问的地址。
     """
     found: list[str] = []
 
@@ -1277,7 +1288,7 @@ def _extract_image_urls(result: Any, limit: int = 8) -> list[str]:
         if len(found) >= limit:
             return
         if isinstance(v, str):
-            for m in _IMG_URL_RE.findall(v):
+            for m in pattern.findall(v):
                 if m not in found:
                     found.append(m)
                 if len(found) >= limit:
@@ -1289,8 +1300,23 @@ def _extract_image_urls(result: Any, limit: int = 8) -> list[str]:
             for x in v:
                 walk(x)
 
-    walk(result)
+    walk(value)
     return found[:limit]
+
+
+def _extract_image_urls(result: Any, limit: int = 8) -> list[str]:
+    """从工具返回值里挑出能直接在对话里显示的图片 URL。"""
+    return _scan_urls(result, _IMG_URL_RE, limit)
+
+
+def _extract_audio_urls(result: Any, limit: int = 4) -> list[str]:
+    """从工具返回值里挑出能直接播放的音频 URL（wav / mp3 / m4a …）。"""
+    return _scan_urls(result, _AUDIO_URL_RE, limit)
+
+
+def _extract_video_urls(result: Any, limit: int = 4) -> list[str]:
+    """从工具返回值里挑出能直接播放的视频 URL（mp4 / webm / mov …）。"""
+    return _scan_urls(result, _VIDEO_URL_RE, limit)
 
 
 # 工具返回里的图片地址由界面直接展示，模型不必再复述一遍链接
@@ -1947,6 +1973,8 @@ async def chat_stream(req: Request) -> StreamingResponse:
         # 本轮产物图（出图工具返回的 URL）：要跟着 assistant 消息一起落盘，
         # 否则刷新页面就没了
         answer_images: list[str] = []
+        # 本轮产物音视频（TTS / 配音 / 渲染工具返回的可播地址），同样要落盘
+        answer_media: list[dict[str, str]] = []
         try:
             # 本地离线模式：拦截云端模型调用，不发起任何外网请求
             if _is_local_mode() and (active_cfg.get("provider") or "local").lower() == "openai_compatible":
@@ -2050,7 +2078,8 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 _partial_state["ts"] = now_p
                 conv["messages"] = history + [
                     {"role": "user", "content": message, "images": images},
-                    {"role": "assistant", "content": part, "images": list(answer_images), "partial": True},
+                    {"role": "assistant", "content": part, "images": list(answer_images),
+                     "media": list(answer_media), "partial": True},
                 ]
                 conv["updated_at"] = now_p
                 try:
@@ -2255,6 +2284,21 @@ async def chat_stream(req: Request) -> StreamingResponse:
                             if answer_images:
                                 yield f"data: {json.dumps({'type': 'image', 'items': list(answer_images)}, ensure_ascii=False)}\n\n"
 
+                            # 音视频产物同理：模型转述不了可播地址，直接下发播放器
+                            _known_media = {x["url"] for x in answer_media}
+                            _new_media: list[dict[str, str]] = []
+                            for _kind, _finder in (("audio", _extract_audio_urls),
+                                                   ("video", _extract_video_urls)):
+                                for _u in _finder(result):
+                                    if _u in _known_media:
+                                        continue
+                                    _known_media.add(_u)
+                                    _item = {"kind": _kind, "url": _u}
+                                    answer_media.append(_item)
+                                    _new_media.append(_item)
+                            if _new_media:
+                                yield f"data: {json.dumps({'type': 'media', 'items': _new_media}, ensure_ascii=False)}\n\n"
+
                             if need_confirm:
                                 yield f"data: {json.dumps({'type': 'confirm', 'tool': tname, 'arguments': args, 'path': result.get('path'), 'preview': result.get('preview'), 'exists': result.get('exists')}, ensure_ascii=False)}\n\n"
                             else:
@@ -2369,7 +2413,8 @@ async def chat_stream(req: Request) -> StreamingResponse:
             # 落盘本轮
             now = time.time()
             history.append({"role": "user", "content": message, "images": images})
-            history.append({"role": "assistant", "content": answer, "images": answer_images})
+            history.append({"role": "assistant", "content": answer, "images": answer_images,
+                            "media": answer_media})
             conv["messages"] = history
             conv["updated_at"] = now
             if not conv.get("title") or conv["title"] == "新对话":
