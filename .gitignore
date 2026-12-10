@@ -27,6 +27,7 @@ output/
 # ---- 备份与临时 ----
 _backup/
 _backup_*/
+backups/
 *.bak
 *.bak-*
 _probe/

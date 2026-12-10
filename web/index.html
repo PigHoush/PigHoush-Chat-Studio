@@ -129,6 +129,13 @@
   .bubble .images{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
   .bubble .images img{max-width:180px;max-height:140px;border-radius:8px;border:1px solid var(--border)}
   .bubble .images.gen img{max-width:320px;max-height:320px}
+  /* 音视频产物：播放器 + 下载 */
+  .bubble .media{display:flex;flex-direction:column;gap:8px;margin-bottom:8px}
+  .bubble .media .mi{display:flex;flex-direction:column;gap:3px;max-width:420px}
+  .bubble .media .mi audio{width:100%;max-width:420px;height:38px}
+  .bubble .media .mi video{max-width:420px;max-height:300px;border-radius:8px;border:1px solid var(--border);background:#000}
+  .bubble .media .mi a{font-size:11px;color:var(--accent);text-decoration:none;opacity:.9;width:max-content}
+  .bubble .media .mi a:hover{text-decoration:underline}
   /* 出图尺寸卡 */
   .sizecard{margin:4px 0 2px;border:1px solid var(--border);border-radius:11px;background:var(--panel2);padding:11px 12px;max-width:520px}
   .sizecard .sc-title{font-size:11.5px;color:var(--sub);margin-bottom:7px}
@@ -644,6 +651,19 @@ function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':
 function imagesBlock(list, big){
   if(!list||!list.length)return '';
   return '<div class="images'+(big?' gen':'')+'">'+list.map(u=>`<img src="${escapeHtml(u)}" loading="lazy">`).join('')+'</div>';
+}
+// 音视频条：TTS / 配音 / 渲染工具的产物，直接出播放器（不再只显示一行路径）
+function mediaBlock(list){
+  if(!list||!list.length)return '';
+  const rows=list.map(it=>{
+    const u=escapeHtml((it&&it.url)||'');
+    if(!u)return '';
+    const player=(it.kind==='video')
+      ? `<video src="${u}" controls preload="metadata"></video>`
+      : `<audio src="${u}" controls preload="metadata"></audio>`;
+    return `<div class="mi">${player}<a href="${u}" download>下载</a></div>`;
+  }).filter(Boolean).join('');
+  return rows?'<div class="media">'+rows+'</div>':'';
 }
 
 // ---------- 出图尺寸卡：比例与分辨率都按 Z-Image 的定义来，这里只做换算与展示 ----------
@@ -1264,9 +1284,10 @@ function msgNode(m){
   el.className='msg '+m.role;
   const av=m.role==='user'?'我':'AI';
   const imgs=imagesBlock(m.images, m.role==='assistant');
+  const media=mediaBlock(m.media);
   const bodyHtml=m.role==='assistant'?renderMd(m.content):escapeHtml(m.content);
   const srcHtml=m.sources?sourcesBlock(m.sources,m.sourceQuery||''):'';
-  el.innerHTML=`<div class="avatar">${av}</div><div class="bubble">${imgs}${bodyHtml}${srcHtml}</div>`;
+  el.innerHTML=`<div class="avatar">${av}</div><div class="bubble">${imgs}${media}${bodyHtml}${srcHtml}</div>`;
   const actions=document.createElement('div'); actions.className='msg-actions';
   const quote=document.createElement('button');
   quote.className='msg-speak'; quote.title='引用这条继续追问'; quote.textContent='💬';
@@ -1737,7 +1758,7 @@ async function send(){
   appendMsg(userMsg); state.messages.push(userMsg);
   state.images=[]; renderPreview(); $('input').value=''; clearQuote();
 
-  const aiMsg={role:'assistant',content:'',images:[]};
+  const aiMsg={role:'assistant',content:'',images:[],media:[]};
   const aiNode=msgNode(aiMsg); $('messages').appendChild(aiNode);
   const bubble=aiNode.querySelector('.bubble');
   let toolTip='';
@@ -1750,7 +1771,7 @@ async function send(){
     });
     const reader=resp.body.getReader(); const dec=new TextDecoder(); let buf=''; let answer='';
     // 出图这类工具一跑就是几十秒，期间没有字流，靠走秒让用户知道没卡死
-    const repaint=()=>{bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;};
+    const repaint=()=>{bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+mediaBlock(aiMsg.media)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;};
     const stopWait=()=>{ if(waitTimer){ clearInterval(waitTimer); waitTimer=null; } };
     while(true){
       const {done,value}=await reader.read(); if(done)break;
@@ -1760,8 +1781,8 @@ async function send(){
         if(!line.startsWith('data:'))continue;
         const json=JSON.parse(line.slice(5).trim());
         if(json.type==='delta'){stopWait(); answer+=json.text; repaint();}
-        else if(json.type==='warning'){toolTip+='<div class="tool-tip" style="color:var(--err)">⚠️ '+escapeHtml(json.text||'')+'</div>'; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
-        else if(json.type==='sources'){aiMsg.sources=json.sources; aiMsg.sourceQuery=json.query||''; bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'');}
+        else if(json.type==='warning'){toolTip+='<div class="tool-tip" style="color:var(--err)">⚠️ '+escapeHtml(json.text||'')+'</div>'; repaint();}
+        else if(json.type==='sources'){aiMsg.sources=json.sources; aiMsg.sourceQuery=json.query||''; repaint();}
         else if(json.type==='notice'){stopWait(); toolTip='<div class="tool-tip">⏳ '+escapeHtml(json.text||'')+'</div>'; repaint();}
         else if(json.type==='tool'){
           stopWait();
@@ -1773,6 +1794,7 @@ async function send(){
         }
         else if(json.type==='size'){stopWait(); toolTip=sizeCardHtml(json); repaint();}
         else if(json.type==='image'){stopWait(); aiMsg.images=json.items||[]; repaint();}
+        else if(json.type==='media'){stopWait(); aiMsg.media=(aiMsg.media||[]).concat(json.items||[]); repaint();}
         else if(json.type==='confirm'){
           const label=json.tool||'', path=json.path||'', preview=(json.preview||'').slice(0,120);
           const exist=json.exists?'（已存在，将覆盖）':'';
