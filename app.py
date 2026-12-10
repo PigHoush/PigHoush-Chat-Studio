@@ -51,7 +51,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.5.9"
+APP_VERSION = "0.6.0"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -963,8 +963,11 @@ async def add_memory(req: Request) -> dict[str, Any]:
         body = {}
     content = (body.get("content") or "").strip()
     category = (body.get("category") or "fact").strip()
+    source = (body.get("source") or "manual").strip()
+    if source not in ("manual", "auto"):
+        source = "manual"
     try:
-        info = memory_store.add_memory(content, category=category)
+        info = memory_store.add_memory(content, category=category, source=source)
         return {"ok": True, "memory": info}
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
@@ -1317,6 +1320,70 @@ def _extract_audio_urls(result: Any, limit: int = 4) -> list[str]:
 def _extract_video_urls(result: Any, limit: int = 4) -> list[str]:
     """从工具返回值里挑出能直接播放的视频 URL（mp4 / webm / mov …）。"""
     return _scan_urls(result, _VIDEO_URL_RE, limit)
+
+
+# ---- 记忆自动抽取：只在用户本轮有"长期化"措辞时才多跑一次推理，抽到候选先弹卡确认 ----
+# 不每轮都抽：省一次推理，也避免把一次性任务记成长期设定。
+_MEM_SIGNAL_RE = re.compile(
+    r"记住|记一下|记下来|以后都|以后要|以后别|从现在起|我习惯|我的习惯|我通常|一律|不要再|"
+    r"每次都要|我叫|我的名字|我是|我喜欢|我不喜欢|我们约定|统一用|固定用"
+)
+_MEM_CATEGORIES = ("project", "character", "preference", "fact")
+
+
+def _should_extract_memory(text: str) -> bool:
+    """这轮值不值得多跑一次推理去抽记忆：只看用户自己的措辞。"""
+    t = (text or "").strip()
+    if not t or len(t) > 400:
+        return False
+    return bool(_MEM_SIGNAL_RE.search(t))
+
+
+def _extract_memory_candidate(text: str, answer: str, settings: dict) -> Optional[dict[str, str]]:
+    """让当前模型从这一轮里挑出一条值得长期记住的信息；抽不到就返回 None。
+
+    复用已加载的对话模型，不额外加载，也不占新显存；解析失败一律静默返回 None，
+    记忆是锦上添花，任何异常都不该影响主回答。
+    """
+    sys_msg = (
+        "你在做长期记忆抽取。只输出一行 JSON，不要解释、不要代码块、不要前后缀：\n"
+        '{"content": "一句话，用第三人称陈述用户本人的事实或偏好", '
+        '"category": "project|character|preference|fact"}\n'
+        "只抽取用户本人讲的、以后还会反复用到的稳定信息：身份、习惯、长期偏好、项目设定、"
+        "双方约定好的口径。一次性的任务、临时的数字、助手自己的话都不要。\n"
+        "没有值得记的就只输出 NONE。"
+    )
+    user_msg = "用户说：%s\n\n助手答：%s" % ((text or "").strip(), (answer or "").strip()[:600])
+    s = dict(settings or {})
+    s["max_tokens"] = min(int(s.get("max_tokens") or 96), 96)
+    s["temperature"] = 0.2
+    raw = engine.chat([{"role": "system", "content": sys_msg},
+                       {"role": "user", "content": user_msg}], s)
+    txt = clean_think(raw or "").strip()
+    if not txt or txt.upper().startswith("NONE") or "NONE" in txt[:16].upper():
+        return None
+    m = re.search(r"\{[^{}]*\}", txt, re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except Exception:
+        return None
+    content = str(data.get("content") or "").strip()
+    if len(content) < 4:
+        return None
+    cat = str(data.get("category") or "fact").strip().lower()
+    if cat not in _MEM_CATEGORIES:
+        cat = "fact"
+    # 已经有高度相近的条目就不再提：向量打分 ≥0.92 视为同一条
+    try:
+        near = memory_store.search(content, top_k=1)
+        if near and float(near[0].get("score") or 0) >= 0.92:
+            return None
+    except Exception:
+        pass
+    return {"content": content[:200], "category": cat}
+
 
 
 # 工具返回里的图片地址由界面直接展示，模型不必再复述一遍链接
@@ -2446,9 +2513,20 @@ async def chat_stream(req: Request) -> StreamingResponse:
             except Exception:
                 followups = []
 
+            # 记忆候选：只在用户本轮措辞有长期化信号时才多跑一次推理；
+            # 抽到先弹卡，用户点「记住」才入库（source=auto），不自动写入。
+            mem_cand: Optional[dict[str, str]] = None
+            try:
+                if _should_extract_memory(message):
+                    mem_cand = _extract_memory_candidate(message, answer, settings)
+            except Exception:
+                mem_cand = None
+
             yield f"data: {json.dumps({'type': 'done', 'message': {'role': 'assistant', 'content': answer}}, ensure_ascii=False)}\n\n"
             if followups:
                 yield f"data: {json.dumps({'type': 'followups', 'items': followups}, ensure_ascii=False)}\n\n"
+            if mem_cand:
+                yield f"data: {json.dumps({'type': 'memory', 'candidate': mem_cand}, ensure_ascii=False)}\n\n"
         except Exception as exc:  # noqa: BLE001
             # 原来只把 str(exc) 发给前端，服务端日志啥也不留；
             # 像 "cannot release un-acquired lock" 这种只有一句话的错误无法定位出处。

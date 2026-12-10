@@ -136,6 +136,18 @@
   .bubble .media .mi video{max-width:420px;max-height:300px;border-radius:8px;border:1px solid var(--border);background:#000}
   .bubble .media .mi a{font-size:11px;color:var(--accent);text-decoration:none;opacity:.9;width:max-content}
   .bubble .media .mi a:hover{text-decoration:underline}
+  /* 记忆候选卡 */
+  .bubble .mem{margin-top:10px;display:flex;flex-direction:column;gap:6px}
+  .bubble .memc{border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:8px;padding:8px 10px;background:var(--panel2);font-size:13px}
+  .bubble .memh{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:3px}
+  .bubble .memt{font-size:11.5px;color:var(--sub)}
+  .bubble .memb{border:1px solid var(--border);background:var(--panel);color:var(--text);border-radius:6px;padding:1px 8px;font-size:11.5px;cursor:pointer;margin-left:6px}
+  .bubble .memb:hover{border-color:var(--accent);color:var(--accent)}
+  .bubble .memb.no{color:var(--sub)}
+  .bubble .memx{line-height:1.55;word-break:break-word}
+  .bubble .mems{font-size:11.5px;color:var(--sub)}
+  .bubble .mems.ok{color:var(--ok)}
+  .bubble .mems.err{color:var(--err)}
   /* 出图尺寸卡 */
   .sizecard{margin:4px 0 2px;border:1px solid var(--border);border-radius:11px;background:var(--panel2);padding:11px 12px;max-width:520px}
   .sizecard .sc-title{font-size:11.5px;color:var(--sub);margin-bottom:7px}
@@ -664,6 +676,34 @@ function mediaBlock(list){
     return `<div class="mi">${player}<a href="${u}" download>下载</a></div>`;
   }).filter(Boolean).join('');
   return rows?'<div class="media">'+rows+'</div>':'';
+}
+// 记忆候选卡：模型自己抽出来的"值得长期记住"的一条，点「记住」才入库
+function memBlock(list){
+  if(!list||!list.length)return '';
+  const tagName=c=>({preference:'偏好',project:'项目',character:'设定',fact:'事实'}[c]||'事实');
+  return '<div class="mem">'+list.map(c=>
+    `<div class="memc" data-content="${escapeHtml(c.content||'')}" data-category="${escapeHtml(c.category||'fact')}">`
+    +`<div class="memh"><span class="memt">记忆候选 · ${tagName(c.category)}</span>`
+    +`<span class="memacts"><button class="memb" onclick="memDecide(this,1)">记住</button>`
+    +`<button class="memb no" onclick="memDecide(this,0)">忽略</button></span></div>`
+    +`<div class="memx">${escapeHtml(c.content||'')}</div></div>`
+  ).join('')+'</div>';
+}
+async function memDecide(btn, ok){
+  const card=btn.closest('.memc'); if(!card)return;
+  if(!ok){ card.remove(); return; }
+  const content=card.dataset.content||'', category=card.dataset.category||'fact';
+  const acts=card.querySelector('.memacts');
+  if(acts) acts.innerHTML='<span class="mems">保存中…</span>';
+  try{
+    const r=await fetch('/api/memories',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({content, category, source:'auto'})});
+    const j=await r.json();
+    if(!j.ok) throw new Error(j.error||'保存失败');
+    if(acts) acts.innerHTML='<span class="mems ok">✅ 已记住</span>';
+  }catch(e){
+    if(acts) acts.innerHTML='<span class="mems err">⚠️ '+escapeHtml(String(e.message||e))+'</span>';
+  }
 }
 
 // ---------- 出图尺寸卡：比例与分辨率都按 Z-Image 的定义来，这里只做换算与展示 ----------
@@ -1758,7 +1798,7 @@ async function send(){
   appendMsg(userMsg); state.messages.push(userMsg);
   state.images=[]; renderPreview(); $('input').value=''; clearQuote();
 
-  const aiMsg={role:'assistant',content:'',images:[],media:[]};
+  const aiMsg={role:'assistant',content:'',images:[],media:[],mem:[]};
   const aiNode=msgNode(aiMsg); $('messages').appendChild(aiNode);
   const bubble=aiNode.querySelector('.bubble');
   let toolTip='';
@@ -1771,7 +1811,7 @@ async function send(){
     });
     const reader=resp.body.getReader(); const dec=new TextDecoder(); let buf=''; let answer='';
     // 出图这类工具一跑就是几十秒，期间没有字流，靠走秒让用户知道没卡死
-    const repaint=()=>{bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+mediaBlock(aiMsg.media)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||''); $('messages').scrollTop=$('messages').scrollHeight;};
+    const repaint=()=>{bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+mediaBlock(aiMsg.media)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'')+memBlock(aiMsg.mem); $('messages').scrollTop=$('messages').scrollHeight;};
     const stopWait=()=>{ if(waitTimer){ clearInterval(waitTimer); waitTimer=null; } };
     while(true){
       const {done,value}=await reader.read(); if(done)break;
@@ -1795,6 +1835,7 @@ async function send(){
         else if(json.type==='size'){stopWait(); toolTip=sizeCardHtml(json); repaint();}
         else if(json.type==='image'){stopWait(); aiMsg.images=json.items||[]; repaint();}
         else if(json.type==='media'){stopWait(); aiMsg.media=(aiMsg.media||[]).concat(json.items||[]); repaint();}
+        else if(json.type==='memory'){ aiMsg.mem=(aiMsg.mem||[]).concat([json.candidate]).filter(Boolean); repaint(); }
         else if(json.type==='confirm'){
           const label=json.tool||'', path=json.path||'', preview=(json.preview||'').slice(0,120);
           const exist=json.exists?'（已存在，将覆盖）':'';
