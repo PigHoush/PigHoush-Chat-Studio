@@ -29,6 +29,43 @@ _THINK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
 _TOOLCALL_RE = re.compile(r"<tool_call\b[^>]*>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
 
 
+def read_gguf_chat_template(path: str) -> str:
+    """从 GGUF 元数据里取 chat template；取不到返回空串。"""
+    try:
+        import gguf  # llama-cpp-python 自带
+        r = gguf.GGUFReader(path, "r")
+        f = r.get_field("tokenizer.chat_template")
+        if not f:
+            return ""
+        return bytes(f.parts[f.data[0]].tolist()).decode("utf-8", "ignore")
+    except Exception:
+        return ""
+
+
+def build_nothink_handler(model_path: str):
+    """给纯文字 Qwen3 一类模型装一个"关思考"的 chat handler。
+
+    这些模型的 chat template 用 `enable_thinking` 控制是否先写 <think>；
+    纯文字分支此前没有 chat_handler，这个开关根本没传进去，
+    于是每轮都先吐一长段思考——既吃掉 max_tokens，又让"只许输出一行 JSON"
+    这类小请求整段被截断、清理后为空。这里是模板级把变量钉成 false。
+
+    模板不含 enable_thinking 时返回 None（不干预）。
+    """
+    tpl = read_gguf_chat_template(model_path)
+    if not tpl or "enable_thinking" not in tpl:
+        return None
+    try:
+        from llama_cpp.llama_chat_format import Jinja2ChatFormatter
+        tpl = "{%- set enable_thinking = false %}\n" + tpl
+        fmt = Jinja2ChatFormatter(template=tpl, eos_token="<|im_end|>",
+                                  bos_token="", add_generation_prompt=True)
+        return fmt.to_chat_handler()
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
 def clean_think(text: str) -> str:
     """剥离 think 思考块与 tool_call 调用块。"""
     if not isinstance(text, str) or not text:
@@ -303,6 +340,9 @@ class Engine:
                             preserve_thinking=preserve_think,
                             verbose=False,
                         )
+            elif not enable_think:
+                # 纯文字模型：默认 chat template 不带 enable_thinking 参数，思考关不掉。
+                chat_handler = build_nothink_handler(model_path)
 
             self.llm = Llama(
                 model_path=model_path,
