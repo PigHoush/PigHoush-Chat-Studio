@@ -79,6 +79,27 @@ def _content_text(item: dict) -> str:
     return str(content)
 
 
+def _shorten_for_budget(text: str, cur_tok: int, keep_tok: int,
+                        tok) -> str:
+    """把一条过长的消息压到 keep_tok 以内：保留首尾、中间标省略量。
+
+    整条丢弃会让模型完全看不见那段素材（"按上面的格式改"就变成凭空要求），
+    所以超长素材改为截断保留，至少首尾还在。
+    """
+    n = len(text)
+    if n <= 0 or keep_tok <= 0 or cur_tok <= keep_tok:
+        return text
+    ratio = keep_tok / cur_tok
+    head = max(40, int(n * ratio * 0.6))
+    tail = max(40, int(n * ratio * 0.35))
+    if head + tail >= n:
+        return text
+    omitted = n - head - tail
+    return (text[:head]
+            + "\n…（中间省略 %d 字，原文过长已截断）…\n" % omitted
+            + text[-tail:])
+
+
 def trim_history_to_budget(engine: "Engine", history: list[dict], system_prompt: str,
                            user_text: str, max_tokens: int, n_ctx: int,
                            reserve_ratio: float = 0.08) -> list[dict]:
@@ -86,6 +107,9 @@ def trim_history_to_budget(engine: "Engine", history: list[dict], system_prompt:
 
     预算 = n_ctx - 生成预留(max_tokens) - 安全余量；超预算时从最旧一条整轮剔除，
     保留系统提示词与最近对话。本地模型用分词器精确计数；云端无分词器按字符粗估。
+
+    单条用户消息自己就吃掉预算四成以上时（长贴稿、大段参考提示词），
+    不整条丢，而是先压成"首尾 + 省略标记"，再按老规则丢更旧的。
     """
     reserve = int(n_ctx * reserve_ratio)
     budget = max(256, int(n_ctx - max_tokens - reserve))
@@ -94,6 +118,22 @@ def trim_history_to_budget(engine: "Engine", history: list[dict], system_prompt:
         return engine.estimate_tokens(text or "")
 
     trimmed = list(history)
+    # 第一步：超长单条就地截断（只动 user，助手回答丢整条不影响素材连续性）
+    big_share = max(192, int(budget * 0.4))
+    keep_share = max(160, int(budget * 0.45))
+    for i, item in enumerate(trimmed):
+        if item.get("role") != "user":
+            continue
+        raw = _content_text(item)
+        cur = tok(raw)
+        if cur <= big_share:
+            continue
+        short = _shorten_for_budget(raw, cur, keep_share, tok)
+        if short != raw:
+            copy = dict(item)
+            copy["content"] = short
+            trimmed[i] = copy
+
     total = tok(system_prompt) + tok(user_text)
     for item in trimmed:
         total += tok(_content_text(item))

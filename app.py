@@ -51,7 +51,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.6.1"
 
 engine = Engine()
 _lock = threading.Lock()
