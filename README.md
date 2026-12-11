@@ -175,6 +175,15 @@ PigHoush Z-Image Studio 的 HTTP 接口包成四个工具，纯标准库，无�
 
 - **`timeout` 要放宽**。默认调用超时 90 秒，出图首次要加载模型，很容易超。
   这里给 600 秒，按 server 单独生效。
+- **服务没在跑会自己拉起来**。出图前先探 `/api/info`，连不上就按 `ZIMAGE_HOME`
+  （默认 `D:\PigHoush Studio WebUI\PigHoush Z-Image Studio`）起 8813 壳——
+  隐藏窗口、不开浏览器，壳再按自己 `config.json` 的 `auto_start_backend`
+  拉起 8000 推理后端。最多等 180 秒（`ZIMAGE_BOOT_TIMEOUT`），期间用
+  `_mcp_logs\zimage_launch.lock` 防并发重复拉起，残留锁超 5 分钟自动回收。
+  首次出图会搭上模型加载时间（实测 512×512：冷启动 353 秒、热态 2.6 秒），
+  返回文本会写清这一点。不想要这套行为就设 `ZIMAGE_AUTOSTART=0`。
+  只有 `zimage_generate` 会自启；`status` / `history` 为了不白占显存不会，
+  它们只会提示"生成时会自动启动"。
 - **`zimage_unload` 会走确认**。工具名里出现 `unload` / `release` / `stop` / `abort`
   会被判定为破坏性操作，即使 `confirm_mode` 是 `auto` 也要你点一下，
   避免它在你别的任务还在跑的时候把显存抽走。
@@ -211,6 +220,14 @@ OmniVoice 子后端（默认 `127.0.0.1:8810`）包成三个工具，同样纯�
 
 配置与出图那份同构，差别只在 `env`（`VOICE_BASE`）、`timeout` 给 300 秒、
 `release_chat` 挂 `["voice_speak"]`——配音要独占显存，开跑前先把对话模型让出去。
+
+**服务没在跑也会自己拉起来**，和 Z-Image 同一套：合成前探 `/api/info`，连不上就按
+`VOICE_HOME`（默认 `…\PigHoush Voice Studio\omni`）用 `MWAI\python.exe` 起 `app.py`，
+隐藏窗口、不开浏览器。只拉 omni 这一个引擎，不碰 8816 壳与 vox / asr / cover，
+避免为了配一句话把四个引擎全叫起来。等就绪上限 `VOICE_BOOT_TIMEOUT`（180 秒），
+锁文件 `_mcp_logs\voice_launch.lock`，日志 `_mcp_logs\voice_launch.log`，
+关掉用 `VOICE_AUTOSTART=0`。实测：冷启动 8 秒就绪、首次合成 59.7 秒（含加载），
+热态 4.1 秒。
 
 工具返回文本里带一行 `音频地址：http://127.0.0.1:8810/output/*.wav`，前端就能渲染：
 音频认 `wav / mp3 / m4a / aac / ogg / oga / flac`、视频认 `mp4 / webm / mov / m4v / mkv`，
