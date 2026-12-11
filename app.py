@@ -53,7 +53,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.2"
+APP_VERSION = "0.6.3"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -1341,7 +1341,8 @@ def _should_extract_memory(text: str) -> bool:
     return bool(_MEM_SIGNAL_RE.search(t))
 
 
-def _extract_memory_candidate(text: str, answer: str, settings: dict) -> Optional[dict[str, str]]:
+def _extract_memory_candidate(text: str, answer: str, settings: dict,
+                              _debug: Optional[dict] = None) -> Optional[dict[str, str]]:
     """让当前模型从这一轮里挑出一条值得长期记住的信息；抽不到就返回 None。
 
     复用已加载的对话模型，不额外加载，也不占新显存；解析失败一律静默返回 None，
@@ -1362,11 +1363,21 @@ def _extract_memory_candidate(text: str, answer: str, settings: dict) -> Optiona
         _ut = _ut[:1200] + "\n…（中间省略 %d 字）…\n" % (len(_ut) - 1500) + _ut[-300:]
     user_msg = "用户说：%s\n\n助手答：%s" % (_ut, (answer or "").strip()[:600])
     s = dict(settings or {})
-    s["max_tokens"] = min(int(s.get("max_tokens") or 96), 96)
+    # 96 token 对中文 content + category 的 JSON 太紧，超长就把右花括号截掉、解析失败；
+    # 抽一条记忆本就是一句话，256 足够且不影响其它请求。
+    s["max_tokens"] = min(int(s.get("max_tokens") or 256), 256)
     s["temperature"] = 0.2
     raw = engine.chat([{"role": "system", "content": sys_msg},
                        {"role": "user", "content": user_msg}], s)
+    if _debug is not None:
+        _debug["raw"] = raw
+        _debug["settings"] = dict(s)
     txt = clean_think(raw or "").strip()
+    if not txt:
+        # 未闭合的 <think> 会被整段剔掉；这时再用原始输出碰一次 JSON，别直接判空。
+        txt = (raw or "").strip()
+    if _debug is not None:
+        _debug["after_clean"] = txt
     if not txt or txt.upper().startswith("NONE") or "NONE" in txt[:16].upper():
         return None
     m = re.search(r"\{[^{}]*\}", txt, re.S)
