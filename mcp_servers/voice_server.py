@@ -9,8 +9,15 @@
 **stdout 是协议通道，日志一律写 stderr。**
 
 环境变量：
-    VOICE_BASE      OmniVoice 地址，默认 http://127.0.0.1:8810
-    VOICE_TIMEOUT   单次生成超时秒数，默认 300（首次生成要加载模型）
+    VOICE_BASE          OmniVoice 地址，默认 http://127.0.0.1:8810
+    VOICE_TIMEOUT       单次生成超时秒数，默认 300（首次生成要加载模型）
+    VOICE_HOME          OmniVoice 子工程目录，默认
+                        D:\\PigHoush Studio WebUI\\PigHoush Voice Studio\\omni
+    VOICE_AUTOSTART     1/0，合成前发现服务没起是否自动拉起，默认 1
+    VOICE_BOOT_TIMEOUT  等就绪的上限秒数，默认 180
+
+合成前会先探活；没在跑就自己把 8810 拉起来（隐藏窗口、不开浏览器）。
+只拉 omni 这一个引擎，不动 8816 壳与 vox / asr / cover。
 
 接口契约（照 omni/app.py 的代码路径核实，不是猜的）：
     POST /api/generate   body=GenReq(text/mode/language/ref_audio/ref_text/instruct/
@@ -27,10 +34,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 BASE = (os.environ.get("VOICE_BASE") or "http://127.0.0.1:8810").rstrip("/")
@@ -38,8 +47,15 @@ GEN_TIMEOUT = float(os.environ.get("VOICE_TIMEOUT") or 300)
 FAST_TIMEOUT = 15.0
 POLL_INTERVAL = 1.0
 
+HOME = (os.environ.get("VOICE_HOME")
+        or r"D:\PigHoush Studio WebUI\PigHoush Voice Studio\omni").rstrip("\\/")
+AUTOSTART = (os.environ.get("VOICE_AUTOSTART") or "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+BOOT_TIMEOUT = float(os.environ.get("VOICE_BOOT_TIMEOUT") or 180)
+LOCK_STALE = 300.0
+
 PROTOCOL_VERSION = "2025-06-18"
-SERVER_INFO = {"name": "pighoush-voice", "version": "0.1.0"}
+SERVER_INFO = {"name": "pighoush-voice", "version": "0.2.0"}
 
 
 def log(*args: Any) -> None:
@@ -71,6 +87,96 @@ def _post_json(path: str, payload: dict, timeout: float = FAST_TIMEOUT) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+# ---------------------------------------------------------------- 自启
+
+_LOCK = Path(__file__).resolve().parent.parent / "_mcp_logs" / "voice_launch.lock"
+_LAUNCH_LOG = Path(__file__).resolve().parent.parent / "_mcp_logs" / "voice_launch.log"
+
+
+def _probe(timeout: float = 2.0) -> bool:
+    try:
+        _get_json("/api/info", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def _spawn() -> str:
+    """只拉起 omni 引擎（8810）：隐藏窗口、不开浏览器。返回失败原因，成功给空串。"""
+    py = os.path.join(HOME, "MWAI", "python.exe")
+    app_py = os.path.join(HOME, "app.py")
+    if not os.path.isfile(app_py):
+        return f"找不到 {app_py}，检查 VOICE_HOME 是否指向 omni 目录。"
+    if not os.path.isfile(py):
+        return f"找不到 OmniVoice 的 Python：{py}"
+
+    CREATE_NO_WINDOW = 0x08000000
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    flags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+    try:
+        _LAUNCH_LOG.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(_LAUNCH_LOG, "ab")
+        subprocess.Popen(
+            [py, app_py], cwd=HOME,
+            stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
+            creationflags=flags, close_fds=True,
+        )
+        fh.close()
+    except Exception as e:
+        return f"拉起 OmniVoice 失败：{type(e).__name__}: {e}"
+    return ""
+
+
+def ensure_service() -> tuple[bool, str]:
+    """确保 8810 在跑。返回 (是否就绪, 给用户看的说明)。"""
+    if _probe():
+        return True, ""
+    if not AUTOSTART:
+        return False, (f"OmniVoice 网关 {BASE} 没在运行，且自动启动已关闭"
+                       "（VOICE_AUTOSTART=0）。手动启动 Voice Studio 再试。")
+
+    got_lock = False
+    try:
+        _LOCK.parent.mkdir(parents=True, exist_ok=True)
+        if _LOCK.exists() and (time.time() - _LOCK.stat().st_mtime) > LOCK_STALE:
+            _LOCK.unlink(missing_ok=True)
+        try:
+            fd = os.open(str(_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            pass
+        else:
+            os.write(fd, f"{os.getpid()} {time.time():.0f}".encode("ascii"))
+            os.close(fd)
+            got_lock = True
+    except Exception as e:
+        log("锁文件异常（继续尝试拉起）:", e)
+
+    started = time.time()
+    if got_lock:
+        log("[voice-mcp] 8810 没在运行，正在自动启动 OmniVoice…")
+        err = _spawn()
+        if err:
+            _LOCK.unlink(missing_ok=True)
+            return False, err
+
+    deadline = time.time() + BOOT_TIMEOUT
+    while time.time() < deadline:
+        if _probe():
+            spent = time.time() - started
+            if got_lock:
+                _LOCK.unlink(missing_ok=True)
+            log(f"[voice-mcp] 8810 已就绪，用时 {spent:.1f}s")
+            if spent < 1.0:
+                return True, ""
+            return True, f"已自动启动 OmniVoice，{spent:.0f} 秒就绪"
+        time.sleep(1.0)
+
+    if got_lock:
+        _LOCK.unlink(missing_ok=True)
+    return False, (f"自动启动 OmniVoice 后等了 {BOOT_TIMEOUT:.0f} 秒仍未就绪。"
+                   f"看 {_LAUNCH_LOG} 与 {HOME} 下的报错。")
+
+
 # ---------------------------------------------------------------- 工具
 
 TOOLS: list[dict[str, Any]] = [
@@ -78,7 +184,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "voice_speak",
         "description": (
             "把一段文本合成语音（OmniVoice 本地 TTS），返回可播放的音频地址。"
-            "适合朗读台词、口播稿、旁白；首次调用要加载模型，可能等几十秒。"
+            "适合朗读台词、口播稿、旁白；服务没在运行时会自动把它拉起来，"
+            "首次调用要加载模型，可能等几十秒。"
             "想指定音色时先调 voice_voices 拿参考音频文件名，再填 voice。"
         ),
         "inputSchema": {
@@ -146,6 +253,11 @@ def tool_speak(args: dict) -> tuple[str, bool]:
     if not text:
         return "text 不能为空。", True
 
+    # 合成前先把 8810 拉起来：这是唯一会自动启动服务的入口
+    ready, boot_note = ensure_service()
+    if not ready:
+        return f"语音合成失败：{boot_note}", True
+
     payload: dict[str, Any] = {
         "text": text,
         "mode": "clone",
@@ -176,7 +288,7 @@ def tool_speak(args: dict) -> tuple[str, bool]:
             pass
         return f"OmniVoice 接口返回 {e.code}：{body or e.reason}", True
     except Exception as e:
-        return f"请求 OmniVoice 失败（{type(e).__name__}: {e}）。确认 {BASE} 在运行。", True
+        return f"请求 OmniVoice 失败（{type(e).__name__}: {e}）。网关 {BASE} 已探活通过，问题在引擎内部。", True
 
     task_id = str(task.get("task_id") or "")
     if not task_id:
@@ -201,6 +313,12 @@ def tool_speak(args: dict) -> tuple[str, bool]:
         # 这一行是给客户端渲染播放器用的：前端按 http 地址直接出 audio 控件
         f"音频地址：{url}",
     ]
+    if boot_note:
+        if elapsed >= 30:
+            lines.append(f"（{boot_note}；首次合成含模型加载，这 {elapsed:.0f} 秒里大部分是加载时间，"
+                         f"之后每句只要几秒）")
+        else:
+            lines.append(f"（{boot_note}）")
     return "\n".join(lines), False
 
 
@@ -213,7 +331,8 @@ def tool_voices(args: dict) -> tuple[str, bool]:
         try:
             info = _get_json("/api/references", timeout=30)
         except Exception as e2:
-            return f"连不上 OmniVoice（{type(e2).__name__}: {e2}）。地址 {BASE}。", True
+            return (f"连不上 OmniVoice（{type(e2).__name__}: {e2}）。地址 {BASE}。"
+                    "服务没开——合成时会自动启动。", True)
 
     refs = info.get("items") if isinstance(info, dict) else None
     if refs is None and isinstance(info, dict):
@@ -245,7 +364,8 @@ def tool_status(args: dict) -> tuple[str, bool]:
     try:
         info = _get_json("/api/info", timeout=30)
     except Exception as e:
-        return f"连不上 OmniVoice（{type(e).__name__}: {e}）。地址 {BASE}，确认服务是否启动。", True
+        return (f"连不上 OmniVoice（{type(e).__name__}: {e}）。地址 {BASE}。"
+                "服务没开——直接让它配音就行，合成时会自动启动。", True)
 
     lines = [f"后端：{BASE}"]
     loaded = info.get("model_loaded")
