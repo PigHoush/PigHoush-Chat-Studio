@@ -79,6 +79,11 @@ def _content_text(item: dict) -> str:
     return str(content)
 
 
+# 一张图按多少 token 计入预算：llama.cpp 的视觉编码大致按 max_edge 分块出 token，
+# 1024 边长约 1k 上下，取这个数只为不把图片算成 0（文本预算漏算图片会直接撑爆上下文）。
+IMAGE_TOKEN_EST = 1024
+
+
 def _shorten_for_budget(text: str, cur_tok: int, keep_tok: int,
                         tok) -> str:
     """把一条过长的消息压到 keep_tok 以内：保留首尾、中间标省略量。
@@ -100,9 +105,38 @@ def _shorten_for_budget(text: str, cur_tok: int, keep_tok: int,
             + text[-tail:])
 
 
+def fit_text_for_budget(text: str, budget_tok: int, tok) -> str:
+    """把单段文本压进给定 token 预算（供"本轮输入自己就超预算"时使用）。
+
+    本轮消息不参与历史裁剪，它自己超长时历史清空也救不了；只能截它本身。
+    界面与存档仍保存原文，这里只处理送给模型的副本。
+    """
+    cur = tok(text or "")
+    if cur <= budget_tok:
+        return text
+    return _shorten_for_budget(text or "", cur, budget_tok, tok)
+
+
+def _images_of(item: dict) -> int:
+    """历史一条里带了几张图。兼容 images 列表与多模态 parts。"""
+    imgs = item.get("images") or []
+    if isinstance(imgs, (list, tuple)):
+        n = len(imgs)
+    elif imgs:
+        n = 1
+    else:
+        n = 0
+    content = item.get("content")
+    if isinstance(content, list):
+        n += sum(1 for p in content
+                 if isinstance(p, dict) and p.get("type") in ("image_url", "image"))
+    return n
+
+
 def trim_history_to_budget(engine: "Engine", history: list[dict], system_prompt: str,
                            user_text: str, max_tokens: int, n_ctx: int,
-                           reserve_ratio: float = 0.08) -> list[dict]:
+                           reserve_ratio: float = 0.08,
+                           user_images: int = 0) -> list[dict]:
     """按 token 预算二次裁剪历史。
 
     预算 = n_ctx - 生成预留(max_tokens) - 安全余量；超预算时从最旧一条整轮剔除，
@@ -110,6 +144,7 @@ def trim_history_to_budget(engine: "Engine", history: list[dict], system_prompt:
 
     单条用户消息自己就吃掉预算四成以上时（长贴稿、大段参考提示词），
     不整条丢，而是先压成"首尾 + 省略标记"，再按老规则丢更旧的。
+    工具结果（role=tool）同理：读文件 / 出图返回的长 JSON 截断比整条删更不容易丢线索。
     """
     reserve = int(n_ctx * reserve_ratio)
     budget = max(256, int(n_ctx - max_tokens - reserve))
@@ -118,11 +153,11 @@ def trim_history_to_budget(engine: "Engine", history: list[dict], system_prompt:
         return engine.estimate_tokens(text or "")
 
     trimmed = list(history)
-    # 第一步：超长单条就地截断（只动 user，助手回答丢整条不影响素材连续性）
+    # 第一步：超长单条就地截断（用户素材与工具结果都截；助手回答丢整条不影响素材连续性）
     big_share = max(192, int(budget * 0.4))
     keep_share = max(160, int(budget * 0.45))
     for i, item in enumerate(trimmed):
-        if item.get("role") != "user":
+        if item.get("role") not in ("user", "tool"):
             continue
         raw = _content_text(item)
         cur = tok(raw)
@@ -134,13 +169,13 @@ def trim_history_to_budget(engine: "Engine", history: list[dict], system_prompt:
             copy["content"] = short
             trimmed[i] = copy
 
-    total = tok(system_prompt) + tok(user_text)
+    total = tok(system_prompt) + tok(user_text) + max(0, int(user_images)) * IMAGE_TOKEN_EST
     for item in trimmed:
-        total += tok(_content_text(item))
+        total += tok(_content_text(item)) + _images_of(item) * IMAGE_TOKEN_EST
 
     while trimmed and total > budget:
         dropped = trimmed.pop(0)
-        total -= tok(_content_text(dropped))
+        total -= tok(_content_text(dropped)) + _images_of(dropped) * IMAGE_TOKEN_EST
 
     while trimmed and trimmed[0]["role"] == "assistant":
         trimmed.pop(0)

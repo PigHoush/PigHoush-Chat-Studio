@@ -30,9 +30,11 @@ from fastapi.staticfiles import StaticFiles
 from engine import (
     BASE_DIR,
     Engine,
+    IMAGE_TOKEN_EST,
     build_messages,
     clean_think,
     encode_image_data_uri,
+    fit_text_for_budget,
     _trim_history_by_rounds,
     trim_history_to_budget,
 )
@@ -51,7 +53,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.1"
+APP_VERSION = "0.6.2"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -1353,7 +1355,12 @@ def _extract_memory_candidate(text: str, answer: str, settings: dict) -> Optiona
         "双方约定好的口径。一次性的任务、临时的数字、助手自己的话都不要。\n"
         "没有值得记的就只输出 NONE。"
     )
-    user_msg = "用户说：%s\n\n助手答：%s" % ((text or "").strip(), (answer or "").strip()[:600])
+    # 用户原文可能是一大段素材（上万字），记忆抽取只需要其中的"人说的话"，
+    # 全贴会把这趟小请求也顶到上下文上限；截到 1500 字足够判断。
+    _ut = (text or "").strip()
+    if len(_ut) > 1500:
+        _ut = _ut[:1200] + "\n…（中间省略 %d 字）…\n" % (len(_ut) - 1500) + _ut[-300:]
+    user_msg = "用户说：%s\n\n助手答：%s" % (_ut, (answer or "").strip()[:600])
     s = dict(settings or {})
     s["max_tokens"] = min(int(s.get("max_tokens") or 96), 96)
     s["temperature"] = 0.2
@@ -2033,8 +2040,24 @@ async def chat_stream(req: Request) -> StreamingResponse:
     memory_context = ""
     if use_memory and memory_store.has_memory():
         mem_hits = memory_store.search(message, top_k=5)
-        if mem_hits:
-            memory_context = "\n".join(f"· {h['content']}" for h in mem_hits)
+        # 单条记忆本身可能很长（用户手记的项目设定），几条叠起来会把系统提示撑成大头，
+        # 挤掉真正的历史；这里给注入设总量上限，超出的整条不带，并注明还有几条。
+        _MEM_LIMIT = 1600
+        picked: list[str] = []
+        used = 0
+        for h in mem_hits:
+            line = "· %s" % h["content"]
+            if used + len(line) > _MEM_LIMIT:
+                continue
+            picked.append(line)
+            used += len(line)
+            if used >= _MEM_LIMIT:
+                break
+        if picked:
+            memory_context = "\n".join(picked)
+            rest = len(mem_hits) - len(picked)
+            if rest > 0:
+                memory_context += "\n（另有 %d 条相关记忆因篇幅未带入，必要时可再召出）" % rest
 
     def sse_gen():
         # 本轮产物图（出图工具返回的 URL）：要跟着 assistant 消息一起落盘，
@@ -2096,32 +2119,48 @@ async def chat_stream(req: Request) -> StreamingResponse:
             # 超预算从最旧一轮剔除；预留 max_tokens 给本次回答。
             n_ctx = int(active_cfg.get("n_ctx", 8192))
             max_tokens = int(settings.get("max_tokens", 4096))
+            _budget = max(256, int(n_ctx - max_tokens - int(n_ctx * 0.08)))
+            # 本轮输入不参与历史裁剪，它自己撑爆预算时历史清空也救不了，只能压这份副本；
+            # 界面与存档仍保存原文。
+            _room = max(160, _budget
+                        - engine.estimate_tokens(sys_prompt)
+                        - len(images) * IMAGE_TOKEN_EST)
+            message_for_model = fit_text_for_budget(message, _room, engine.estimate_tokens)
             trimmed = trim_history_to_budget(
-                engine, trimmed, sys_prompt, message, max_tokens, n_ctx
+                engine, trimmed, sys_prompt, message_for_model, max_tokens, n_ctx,
+                user_images=len(images),
             )
-            # 引用锚点：被回看的历史消息补回本次上下文（去重），并在系统提示标注，
-            # 避免长对话裁剪后被引用话题丢失。
+            # 引用锚点：被回看的历史消息补回本次上下文（去重），并在系统提示标注。
+            # 补回后要再收敛一次预算——引用一条万字素材，只 append 不裁剪会直接顶爆上下文。
             if isinstance(quoted, dict):
                 q_role = quoted.get("role")
                 q_content = (quoted.get("content") or "").strip()
                 q_images = quoted.get("images") or []
                 if q_role in ("user", "assistant") and q_content:
+                    q_fit = fit_text_for_budget(
+                        q_content, max(160, int(_budget * 0.35)), engine.estimate_tokens
+                    )
                     already = any(
                         m.get("role") == q_role
-                        and (m.get("content") or "").strip() == q_content
+                        and (m.get("content") or "").strip() == q_fit
                         for m in trimmed
                     )
                     if not already:
-                        trimmed.append({"role": q_role, "content": q_content, "images": q_images})
+                        trimmed.append({"role": q_role, "content": q_fit, "images": q_images})
+                        trimmed = trim_history_to_budget(
+                            engine, trimmed, sys_prompt, message_for_model, max_tokens, n_ctx,
+                            user_images=len(images),
+                        )
                     q_label = "用户提问" if q_role == "user" else "你的回答"
+                    q_head = q_fit[:160] + ("…" if len(q_fit) > 160 else "")
                     sys_prompt = (
-                        sys_prompt + f"\n\n用户本轮正在回看此前一条对话（{q_label}）：\n"
-                        + q_content + "\n请结合这条上下文回答。"
+                        sys_prompt + f"\n\n用户本轮正在回看此前一条对话（{q_label}），"
+                        + "该内容已在上下文中提供：\n" + q_head + "\n请结合这条上下文回答。"
                     ).strip()
             messages = build_messages(
                 sys_prompt,
                 trimmed,
-                message,
+                message_for_model,
                 images,
                 max_edge,
             )
