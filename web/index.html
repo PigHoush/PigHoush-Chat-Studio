@@ -50,6 +50,7 @@
   .rag-box{margin-bottom:10px;border:1px solid var(--border);border-radius:10px;background:var(--panel2);padding:8px 10px}
   .rag-head{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--sub);margin-bottom:6px}
   .rag-attach{cursor:pointer;color:var(--text);font-size:13px}
+  .rag-box.drop-hot{border-color:var(--accent,#7c5cff);box-shadow:0 0 0 2px rgba(124,92,255,.18) inset}
   .rag-toggle{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--sub);margin-bottom:6px;cursor:pointer}
   .rag-list{display:flex;flex-direction:column;gap:4px}
   .rag-item{display:flex;align-items:center;gap:6px;font-size:12px;padding:5px 6px;border-radius:8px;background:var(--panel3)}
@@ -328,7 +329,7 @@
       <button class="ws-btn" id="wsDelBtn" title="删除工作区">✕</button>
     </div>
     <button class="new-btn" id="newBtn">＋ 新建对话</button>
-    <div class="rag-box">
+    <div class="rag-box" id="ragBox">
       <div class="rag-head">
         <span>知识库</span>
         <label class="rag-attach" title="上传 TXT / DOCX / PDF / MD / CSV / HTML / XLSX / PPTX，可多选批量入库">📄<input type="file" id="ragFile" multiple accept=".txt,.docx,.pdf,.md,.markdown,.csv,.html,.htm,.xlsx,.pptx" hidden></label>
@@ -985,8 +986,8 @@ async function uploadRagFiles(fileList, useRelPath){
 }
 $('ragFile').onchange=e=>{const fl=e.target.files;e.target.value='';uploadRagFiles(fl,false);};
 $('ragDir').onchange=e=>{const fl=e.target.files;e.target.value='';uploadRagFiles(fl,true);};
-$('ragZip').onchange=async e=>{
-  const f=e.target.files[0]; e.target.value=''; if(!f) return;
+async function importRagZip(f){
+  if(!f) return;
   const fd=new FormData(); fd.append('file', f);
   const q=state.workspaceId?('?workspace_id='+encodeURIComponent(state.workspaceId)):'';
   try{
@@ -997,6 +998,10 @@ $('ragZip').onchange=async e=>{
     alert(`资料包入库：成功 ${d.ok_count||0}，失败 ${d.fail_count||0}\n`+lines.join('\n'));
     loadDocs();
   }catch(err){ alert('资料包导入失败：'+String(err)); }
+}
+$('ragZip').onchange=async e=>{
+  const f=e.target.files[0]; e.target.value=''; if(!f) return;
+  await importRagZip(f);
 };
 async function delDoc(docId){
   if(!confirm('删除该文档及其知识库片段？'))return;
@@ -1025,6 +1030,60 @@ $('ragReindexFile').onchange=async e=>{
   alert('已重新切片：'+(d.document?d.document.chunk_count:0)+' 片');
   loadDocs();
 };
+
+// ---------- 知识库拖拽入库（文件 / 文件夹 / zip 资料包） ----------
+function readAllEntries(reader){
+  return new Promise((res,rej)=>{
+    const out=[];
+    const step=()=>reader.readEntries(batch=>{
+      if(!batch.length) return res(out);
+      out.push(...batch); step();
+    }, rej);
+    step();
+  });
+}
+async function walkEntry(entry, prefix, out){
+  if(!entry) return;
+  if(entry.isFile){
+    const f=await new Promise((res,rej)=>entry.file(res,rej));
+    if(prefix){ try{ Object.defineProperty(f,'webkitRelativePath',{value:prefix+f.name}); }catch(_){} }
+    out.push(f);
+    return;
+  }
+  if(entry.isDirectory){
+    const entries=await readAllEntries(entry.createReader());
+    for(const en of entries) await walkEntry(en, prefix+entry.name+'/', out);
+  }
+}
+(function bindRagDrop(){
+  const zone=document.getElementById('ragBox');
+  if(!zone) return;
+  const hot=on=>zone.classList.toggle('drop-hot',on);
+  const hasFiles=e=>!!e.dataTransfer&&Array.from(e.dataTransfer.types||[]).indexOf('Files')>=0;
+  ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev,e=>{
+    if(!hasFiles(e)) return;
+    e.preventDefault(); e.dataTransfer.dropEffect='copy'; hot(true);
+  }));
+  zone.addEventListener('dragleave',e=>{ if(!zone.contains(e.relatedTarget)) hot(false); });
+  zone.addEventListener('drop',async e=>{
+    if(!hasFiles(e)) return;
+    e.preventDefault(); hot(false);
+    const items=Array.from(e.dataTransfer.items||[]);
+    const entries=items.map(it=>it.webkitGetAsEntry?it.webkitGetAsEntry():null).filter(Boolean);
+    const hasDir=entries.some(en=>en.isDirectory);
+    if(hasDir){
+      const out=[];
+      for(const en of entries) await walkEntry(en,'',out);
+      if(!out.length){ alert('拖入的文件夹里没有文件'); return; }
+      await uploadRagFiles(out,true);
+      return;
+    }
+    const files=Array.from(e.dataTransfer.files||[]);
+    const zip=files.find(f=>/\.zip$/i.test(f.name));
+    if(zip){ await importRagZip(zip); return; }
+    await uploadRagFiles(files,false);
+  });
+})();
 
 // ---------- 可读写文件（files/ 目录） ----------
 async function loadFiles(){
