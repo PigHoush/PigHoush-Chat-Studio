@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -54,7 +55,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.10"
+APP_VERSION = "0.6.11"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -1963,6 +1964,140 @@ def skills_delete(payload: dict[str, Any]) -> dict[str, Any]:
         skills_store.set_disabled(kept)
     skills_store.reload()
     return {"ok": True, "name": name, "path": str(target), "message": "已移到回收站"}
+
+
+_BAD_SKILL_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_IMPORT_MAX_BYTES = 30 * 1024 * 1024
+_IMPORT_MAX_FILES = 2000
+
+
+def _safe_skill_name(raw: str) -> str:
+    """技能目录名/文件名只留安全字符：去掉路径分隔符、Windows 非法字符与控制符。"""
+    s = _BAD_SKILL_NAME.sub("", str(raw or "")).strip().strip(".").strip()
+    return s[:40]
+
+
+@app.post("/api/skills/create")
+def skills_create(payload: dict[str, Any]) -> dict[str, Any]:
+    """新建一个技能：建目录 + 写一份带 front matter 的 SKILL.md 骨架。"""
+    name = _safe_skill_name(payload.get("name"))
+    if not name:
+        return {"ok": False, "message": '名字不能为空，也不能含 \\ / : * ? " < > |'}
+    desc = " ".join(str(payload.get("description") or "").split())[:300] or "一句话说明「什么情况下该用它」"
+    body = str(payload.get("body") or "").strip() or "## 步骤\n\n1. \n\n## 输出格式\n\n"
+    root = skills_store.skills_dir()
+    target = root / name
+    if target.exists() or (root / f"{name}.md").exists():
+        return {"ok": False, "message": f"已经有一个叫「{name}」的技能了，换个名字或先删掉旧的"}
+    try:
+        target.mkdir(parents=True)
+        (target / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {desc}\n---\n\n# {name}\n\n{body}\n",
+            encoding="utf-8")
+    except OSError as exc:
+        return {"ok": False, "message": f"创建失败：{exc}"}
+    skills_store.reload()
+    return {"ok": True, "name": name, "path": str(target),
+            "message": f"已创建 skills/{name}/SKILL.md，点开可以对照着改"}
+
+
+@app.post("/api/skills/import")
+async def skills_import(request: Request, name: str = "", overwrite: int = 0) -> dict[str, Any]:
+    """导入 zip 包：把豆包/Claude 导出的 skill 压成 zip 直接丢进来。
+
+    不依赖 python-multipart：前端把文件原始字节当请求体发过来。解包自己做（不用
+    extractall），逐条校验越界路径与体积，最后把识别到的技能目录搬进 skills/。
+    """
+    raw = await request.body()
+    if not raw:
+        return {"ok": False, "message": "没有收到文件内容"}
+    if len(raw) > _IMPORT_MAX_BYTES:
+        return {"ok": False, "message": f"压缩包超过 {_IMPORT_MAX_BYTES // 1048576}MB，请先精简再导入"}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile:
+        return {"ok": False, "message": "这不是 zip 压缩包：请把 skill 文件夹压缩成 .zip 再导入"}
+    infos = [i for i in zf.infolist()
+             if not i.is_dir() and "__MACOSX" not in i.filename and not i.filename.endswith(".DS_Store")]
+    if len(infos) > _IMPORT_MAX_FILES:
+        return {"ok": False, "message": f"压缩包内文件太多（{len(infos)} 个，上限 {_IMPORT_MAX_FILES}）"}
+    total = 0
+    for i in infos:
+        norm = i.filename.replace("\\", "/")
+        parts = Path(norm).parts
+        if norm.startswith("/") or ".." in parts or re.match(r"^[A-Za-z]:", norm):
+            return {"ok": False, "message": f"压缩包里有越界路径，已拒绝：{i.filename}"}
+        total += i.file_size
+        if total > _IMPORT_MAX_BYTES:
+            return {"ok": False, "message": "解压后体积过大，已拒绝"}
+
+    root = skills_store.skills_dir()
+    tmp = root / f".import_{uuid.uuid4().hex[:8]}"
+    stage = tmp / "src"
+    imported: list[str] = []
+    skipped: list[str] = []
+    try:
+        stage.mkdir(parents=True)
+        for i in infos:
+            dest = (stage / i.filename.replace("\\", "/")).resolve()
+            if not dest.is_relative_to(stage.resolve()):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(i) as src, open(dest, "wb") as out:
+                while True:
+                    chunk = src.read(262144)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+
+        dirs = [d for d in [stage, *[x for x in stage.rglob("*") if x.is_dir()]]
+                if any((d / n).exists() for n in ("SKILL.md", "skill.md", "skills.md"))]
+        roots = [d for d in dirs if not any(p != d and p in d.parents for p in dirs)]
+        singles: list[Path] = []
+        for md in sorted(stage.glob("*.md")):
+            if md.name.lower() in ("skill.md", "skills.md"):
+                continue
+            try:
+                head = md.read_text(encoding="utf-8-sig", errors="replace")[:2000]
+            except OSError:
+                continue
+            if head.startswith("---") and re.search(r"(?m)^name\s*:", head):
+                singles.append(md)
+        if not roots and not singles:
+            return {"ok": False, "message": "包里没找到技能：需要 <技能名>/SKILL.md，或带 front matter 的单个 md"}
+
+        for src_dir in roots:
+            default_name = _safe_skill_name(name) if src_dir == stage else _safe_skill_name(src_dir.name)
+            dest_name = default_name or f"导入技能-{uuid.uuid4().hex[:4]}"
+            dest = root / dest_name
+            if dest.exists():
+                if not overwrite:
+                    skipped.append(dest_name)
+                    continue
+                _recycle_path(dest)
+            dest.mkdir(parents=True)
+            for child in src_dir.iterdir():
+                shutil.move(str(child), str(dest / child.name))
+            imported.append(dest_name)
+
+        for md in singles:
+            dest_name = _safe_skill_name(md.stem) or f"导入技能-{uuid.uuid4().hex[:4]}"
+            dest = root / f"{dest_name}.md"
+            if dest.exists():
+                if not overwrite:
+                    skipped.append(dest_name)
+                    continue
+                _recycle_path(dest)
+            shutil.move(str(md), str(dest))
+            imported.append(dest_name)
+    except OSError as exc:
+        return {"ok": False, "message": f"解包失败：{exc}"}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        skills_store.reload()
+
+    msg = f"导入 {len(imported)} 个技能" + (f"，跳过已存在的 {len(skipped)} 个：{'、'.join(skipped)}" if skipped else "")
+    return {"ok": True, "imported": imported, "skipped": skipped, "message": msg}
 
 
 @app.get("/api/skills/detail")

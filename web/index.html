@@ -398,10 +398,13 @@
       <div class="rag-head">
         <span>技能（<span id="skillCount">0</span>）</span>
         <span style="display:flex;gap:8px;align-items:center">
+          <span class="rag-attach" id="skillNew" title="新建技能">＋</span>
+          <span class="rag-attach" id="skillImport" title="导入 zip（豆包/Claude 导出的 skill 打包即可）">⬆</span>
           <span class="rag-attach" id="skillRefresh" title="重新扫描 skills 目录">⟳</span>
           <span class="rag-attach" id="skillOpenDir" title="技能目录位置">📁</span>
         </span>
       </div>
+      <input type="file" id="skillFile" accept=".zip" style="display:none">
       <div class="skill-empty" id="skillState">读取中…</div>
       <div class="skill-list" id="skillList"></div>
     </div>
@@ -1288,6 +1291,38 @@ async function openSkill(name,file){
 function closeSkill(){ $('skillModal').classList.add('hidden'); }
 $('skillClose').onclick=closeSkill;
 $('skillRefresh').onclick=()=>loadSkills(true);
+$('skillNew').onclick=async()=>{
+  const raw=prompt('新技能的名字（也是模型调用时用的名字）\n不能含 \\ / : * ? " < > |','我的技能');
+  if(raw===null) return;
+  const name=(raw||'').trim();
+  if(!name){ alert('名字不能为空'); return; }
+  const desc=prompt('一句话说明「什么情况下该用它」，这句是自动匹配的依据。\n例如：用于「帮我整理会议纪要」这类请求','');
+  if(desc===null) return;
+  try{
+    const r=await fetch('/api/skills/create',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name,description:desc})});
+    const d=await r.json();
+    if(!d.ok){ alert(d.message||'创建失败'); return; }
+    await loadSkills(true);
+    openSkill(d.name,'');
+  }catch(e){ alert('创建失败：'+e); }
+};
+$('skillImport').onclick=()=>$('skillFile').click();
+$('skillFile').onchange=async()=>{
+  const f=$('skillFile').files&&$('skillFile').files[0];
+  $('skillFile').value='';
+  if(!f) return;
+  if(!/\.zip$/i.test(f.name)){ alert('请选择 .zip 压缩包'); return; }
+  const btn=$('skillImport'); const old=btn.textContent; btn.textContent='…';
+  try{
+    const r=await fetch('/api/skills/import?name='+encodeURIComponent(f.name.replace(/\.zip$/i,'')),
+      {method:'POST',headers:{'Content-Type':'application/zip'},body:f});
+    const d=await r.json();
+    alert(d.message||(d.ok?'导入完成':'导入失败'));
+    await loadSkills(true);
+  }catch(e){ alert('导入失败：'+e); }
+  finally{ btn.textContent=old; }
+};
 $('skillOpenDir').onclick=()=>{ alert('技能目录：\n'+(state.skillDir||'（未知）')+'\n\n把技能文件夹放进该目录，然后点侧栏的 ⟳ 重新扫描。'); };
 $('skillCopy').onclick=async()=>{
   try{ await navigator.clipboard.writeText($('skillContent').textContent); $('skillCopy').textContent='已复制'; setTimeout(()=>$('skillCopy').textContent='复制全文',1200); }
