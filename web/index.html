@@ -309,6 +309,8 @@
   .skill-files .sk-file.main{color:var(--text)}
   .skill-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
   .skill-pre{margin:0;flex:1;overflow:auto;background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:12px;font-size:12px;line-height:1.7;white-space:pre-wrap;word-break:break-word;color:var(--text);font-family:ui-monospace,Consolas,Menlo,monospace}
+  .skill-edit{resize:none;outline:none;border-color:var(--accent,#7c5cff);min-height:180px}
+  .skill-edit:focus{border-color:var(--accent,#7c5cff)}
   .mem-item .mem-del{flex:none;color:var(--sub);cursor:pointer;font-size:11px;line-height:1}
   .mem-item .mem-del:hover{color:var(--err)}
   .mem-empty{opacity:.5;font-size:12px;padding:6px 2px}
@@ -407,6 +409,7 @@
       <input type="file" id="skillFile" accept=".zip" style="display:none">
       <div class="skill-empty" id="skillState">读取中…</div>
       <div class="skill-list" id="skillList"></div>
+      <div class="skill-empty" id="skillHits"></div>
     </div>
     <button class="pkg-btn" id="exportPkgBtn" title="把对话、知识库、文件与配置打成 zip，便于拷到另一台离线机器">📦 导出工作区（打包迁移）</button>
     <div class="conv-search">
@@ -628,9 +631,13 @@
       <div class="skill-files" id="skillFiles"></div>
       <div class="skill-body">
         <pre class="skill-pre" id="skillContent"></pre>
+        <textarea class="skill-pre skill-edit hidden" id="skillEdit" spellcheck="false"></textarea>
         <div class="tool-actions">
           <button class="tool-ghost" id="skillCopy" type="button">复制全文</button>
           <button class="tool-ghost" id="skillToInput" type="button">填入输入框</button>
+          <button class="tool-ghost" id="skillEditBtn" type="button">编辑</button>
+          <button class="tool-primary hidden" id="skillSaveBtn" type="button">保存</button>
+          <button class="tool-ghost hidden" id="skillCancelBtn" type="button">取消</button>
         </div>
       </div>
     </div>
@@ -740,7 +747,7 @@
   </div>
 <script>
 const $ = id => document.getElementById(id);
-const state = { convId:null, messages:[], images:[], sending:false, ctl:null, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null, showArchived:false, skills:[], skillCfg:{}, skillDir:'', skillCur:null };
+const state = { convId:null, messages:[], images:[], sending:false, ctl:null, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null, showArchived:false, skills:[], skillCfg:{}, skillDir:'', skillCur:null, skillText:'', skillEditing:false };
 
 // ---------- Markdown ----------
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -1202,9 +1209,23 @@ async function loadSkills(force){
     const d=await r.json();
     state.skills=d.items||[]; state.skillCfg=d.config||{}; state.skillDir=d.dir||'';
     renderSkills();
+    loadSkillHits();
   }catch(e){
     box.innerHTML='<div class="skill-empty">技能清单读取失败（服务未响应）</div>';
   }
+}
+async function loadSkillHits(){
+  const el=$('skillHits');
+  el.textContent=''; el.title='';
+  try{
+    const r=await fetch('/api/skills/hits?limit=3');
+    const d=await r.json();
+    const hs=(d.items||[]);
+    if(!hs.length){ el.textContent='还没有技能被触发过（自动预加载或模型主动读都算）。'; return; }
+    el.textContent='最近命中：'+hs.map(h=>h.name+' · '+String(h.t||'').slice(5,16)
+      +'（'+(h.via||'')+'）').join('　|　');
+    el.title=hs.map(h=>(h.t||'')+' ['+(h.via||'')+'] '+h.name+'\n  当时的话：'+(h.q||'（空）')).join('\n');
+  }catch(e){ el.textContent=''; }
 }
 function renderSkills(){
   const box=$('skillList'); box.innerHTML='';
@@ -1262,6 +1283,7 @@ async function deleteSkill(it){
 async function openSkill(name,file){
   const cur=(state.skills||[]).find(x=>x.name===name)||{};
   state.skillCur={name,file:file||''};
+  setSkillEditing(false);
   $('skillTitle').textContent='技能 · '+name;
   $('skillMeta').textContent=cur.description||'';
   // 左列：正文 + 附件
@@ -1282,12 +1304,43 @@ async function openSkill(name,file){
     const d=await r.json();
     const who=state.skillCur.file||'SKILL.md';
     const head=`${who} · ${(d.chars||0).toLocaleString()} 字`;
+    state.skillText=d.content||'';
     box.textContent=d.content
       ? head+'\n'+'─'.repeat(20)+'\n'+d.content
       : (d.message||'（空文件）');
     if(!d.ok&&!d.content) box.textContent=d.message||'读取失败';
   }catch(e){ box.textContent='读取失败：'+e; }
 }
+function setSkillEditing(on){
+  state.skillEditing=!!on;
+  $('skillContent').classList.toggle('hidden',!!on);
+  $('skillEdit').classList.toggle('hidden',!on);
+  $('skillEditBtn').classList.toggle('hidden',!!on);
+  $('skillCopy').classList.toggle('hidden',!!on);
+  $('skillToInput').classList.toggle('hidden',!!on);
+  $('skillSaveBtn').classList.toggle('hidden',!on);
+  $('skillCancelBtn').classList.toggle('hidden',!on);
+  if(on){ $('skillEdit').value=state.skillText||''; $('skillEdit').focus(); }
+}
+async function saveSkill(){
+  if(!state.skillCur) return;
+  const content=$('skillEdit').value;
+  try{
+    const r=await fetch('/api/skills/save',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:state.skillCur.name,file:state.skillCur.file,content})});
+    const d=await r.json();
+    if(!d.ok){ alert(d.message||'保存失败'); return; }
+    setSkillEditing(false);
+    await loadSkills();
+    openSkill(state.skillCur.name,state.skillCur.file);
+  }catch(e){ alert('保存失败：'+e); }
+}
+$('skillEditBtn').onclick=()=>setSkillEditing(true);
+$('skillCancelBtn').onclick=()=>setSkillEditing(false);
+$('skillSaveBtn').onclick=saveSkill;
+$('skillEdit').addEventListener('keydown',(e)=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){ e.preventDefault(); saveSkill(); }
+});
 function closeSkill(){ $('skillModal').classList.add('hidden'); }
 $('skillClose').onclick=closeSkill;
 $('skillRefresh').onclick=()=>loadSkills(true);

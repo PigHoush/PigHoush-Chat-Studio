@@ -18,7 +18,9 @@ front matter 缺失时：目录型技能退回「一级标题当名字、首段�
 - 只认文本扩展名，单文件读取上限 512KB。
 - 统一按 `utf-8-sig` 读：Windows 记事本存出来的带 BOM 文件也能正常解析。
 """
+import json
 import re
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -167,6 +169,55 @@ def disabled_names() -> list[str]:
 
 def is_disabled(name: str) -> bool:
     return (name or "").strip().lower() in _disabled
+
+
+# ---------- 命中记录（放在 skills/ 里，点开头，随目录一起搬） ----------
+_HIT_FILE = ".hits.jsonl"
+_HIT_KEEP = 200
+
+
+def _log_hit(name: str, via: str, text: str) -> None:
+    """记一条命中：谁、怎么命中（自动/工具）、当时的那句话。
+
+    只留最近 200 条，直接覆盖写，不做无限增长；写失败就当没记，绝不影响回答。
+    """
+    try:
+        p = skills_dir() / _HIT_FILE
+        lines: list[str] = []
+        if p.exists():
+            try:
+                lines = [x for x in _read_text(p).splitlines() if x.strip()]
+            except OSError:
+                lines = []
+        rec = {
+            "t": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "name": name,
+            "via": via,
+            "q": " ".join((text or "").split())[:80],
+        }
+        lines.append(json.dumps(rec, ensure_ascii=False))
+        p.write_text("\n".join(lines[-_HIT_KEEP:]) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def hits(limit: int = 20) -> list[dict[str, Any]]:
+    p = skills_dir() / _HIT_FILE
+    if not p.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for line in _read_text(p).splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return []
+    return out[-max(1, limit):][::-1]
 
 
 # ---------- 扫描 ----------
@@ -372,6 +423,7 @@ def load(name: str, rel_file: str = "") -> dict[str, Any]:
             text = _read_text(Path(item["path"]))
         except OSError as exc:
             return {"answer": f"技能文件读取失败：{exc}", "found": True}
+        _log_hit(item["name"], "工具", name)
         _, body = _parse_front_matter(text)
         body = body.strip()
         attach = [a["path"] for a in item.get("attachments") or []]
@@ -461,7 +513,42 @@ def match(text: str, top_k: int = 1, min_score: float = 0.1, min_overlap: int = 
     return out[:max(1, top_k)]
 
 
-def auto_context(text: str, limit: int = 4000) -> str:
+def _attach_excerpts(item: dict[str, Any], budget: int) -> str:
+    """把技能自带模板/参考文件的开头摘出来（最多 3 个、每个最多 800 字）。
+
+    技能真正的价值常常在 `references/` 里的模板，但小模型命中后往往不会再去调
+    `load_skill(file=...)`。命中即把开头一起塞进提示，模型照着结构写就行；
+    超长文件跳过，剩下的仍可让模型按需读。
+    """
+    if budget <= 0:
+        return ""
+    parts: list[str] = []
+    used = 0
+    for a in item.get("attachments") or []:
+        if len(parts) >= 3:
+            break
+        p = Path(item["dir"]) / a["path"]
+        try:
+            if p.stat().st_size > 64 * 1024:
+                continue
+            text = _read_text(p).strip()
+        except OSError:
+            continue
+        if not text:
+            continue
+        room = min(800, budget - used)
+        if room < 200:
+            break
+        chunk = text[:room] + ("…（后面还有，需要时用 load_skill 的 file 参数读全）" if len(text) > room else "")
+        parts.append(f"--- 附件 {a['path']} ---\n{chunk}")
+        used += len(chunk)
+    if not parts:
+        return ""
+    return ("\n\n以下是该技能自带的模板/参考文件开头（直接照它的结构与措辞用，不必再调工具读一遍）：\n"
+            + "\n\n".join(parts))
+
+
+def auto_context(text: str, limit: int = 4000, attach_budget: int = 2500) -> str:
     """命中即预加载：把匹配到的技能正文直接拼进系统提示。
 
     9B 级小模型经常「觉得自己会做」就不去调 load_skill，光在提示里给清单不保险。
@@ -474,6 +561,7 @@ def auto_context(text: str, limit: int = 4000) -> str:
     item = _find(hits[0]["name"])
     if not item:
         return ""
+    _log_hit(item["name"], "自动", text)
     try:
         raw = _read_text(Path(item["path"]))
     except OSError:
@@ -489,6 +577,7 @@ def auto_context(text: str, limit: int = 4000) -> str:
     if attach:
         tail = (f"\n该技能还有附件：{'、'.join(attach)}；"
                 f"需要时用 load_skill(name=\"{item['name']}\", file=\"<附件路径>\") 读取。")
+        tail = _attach_excerpts(item, attach_budget) + tail
     return head + "\n\n" + body + tail
 
 

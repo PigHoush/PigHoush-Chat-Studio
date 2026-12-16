@@ -55,7 +55,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.11"
+APP_VERSION = "0.6.13"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -1863,6 +1863,7 @@ def skills_list(reload: int = 0) -> dict[str, Any]:
             "auto_load": bool(cfg.get("auto_load", True)),
             "index_limit": int(cfg.get("index_limit", 2000)),
             "auto_load_limit": int(cfg.get("auto_load_limit", 4000)),
+            "auto_attach_chars": int(cfg.get("auto_attach_chars", 2500)),
             "disabled": skills_store.disabled_names(),
         },
     }
@@ -2001,6 +2002,53 @@ def skills_create(payload: dict[str, Any]) -> dict[str, Any]:
             "message": f"已创建 skills/{name}/SKILL.md，点开可以对照着改"}
 
 
+@app.post("/api/skills/save")
+def skills_save(payload: dict[str, Any]) -> dict[str, Any]:
+    """保存技能正文或某个附件：先留一份 .bak，再原子写（UTF-8 无 BOM）。"""
+    name = str(payload.get("name") or "").strip()
+    rel = str(payload.get("file") or "").strip().replace("\\", "/").lstrip("/")
+    content = payload.get("content")
+    if not isinstance(content, str):
+        return {"ok": False, "message": "内容必须是文本"}
+    if len(content.encode("utf-8")) > 512 * 1024:
+        return {"ok": False, "message": "超过单文件 512KB 上限"}
+    item = next((x for x in skills_store.summary() if x["name"] == name), None)
+    if not item:
+        return {"ok": False, "message": f"没有名为「{name}」的技能"}
+    if skills_store.is_disabled(name):
+        return {"ok": False, "message": f"技能「{name}」已停用，先启用再改"}
+    root = skills_store.skills_dir().resolve()
+    try:
+        src = (root / item["rel"]).resolve()
+        if not src.is_relative_to(root):
+            return {"ok": False, "message": "技能路径不在 skills 目录内，已拒绝"}
+        if rel:
+            if item.get("single_file"):
+                return {"ok": False, "message": "单文件技能没有附件，只能改它自己的正文"}
+            base = src.parent
+            target = (base / rel).resolve()
+            if not target.is_relative_to(base):
+                return {"ok": False, "message": f"路径越界，禁止写技能目录之外的文件：{rel}"}
+            if not target.exists():
+                return {"ok": False, "message": f"附件不存在：{rel}"}
+        else:
+            target = src
+    except OSError as exc:
+        return {"ok": False, "message": f"路径解析失败：{exc}"}
+    if not target.is_relative_to(root):
+        return {"ok": False, "message": "目标不在 skills 目录内，已拒绝"}
+    if target.suffix.lower() not in skills_store._TEXT_EXTS:
+        return {"ok": False, "message": f"只能保存文本文件，不接受 {target.suffix or '无扩展名'}"}
+    try:
+        shutil.copy2(target, target.with_name(target.name + ".bak"))
+        _atomic_write_text(target, content)
+    except OSError as exc:
+        return {"ok": False, "message": f"保存失败：{exc}"}
+    skills_store.reload()
+    return {"ok": True, "name": name, "file": rel, "chars": len(content),
+            "message": f"已保存 {rel or 'SKILL.md'}（{len(content)} 字），原文件留了一份 .bak"}
+
+
 @app.post("/api/skills/import")
 async def skills_import(request: Request, name: str = "", overwrite: int = 0) -> dict[str, Any]:
     """导入 zip 包：把豆包/Claude 导出的 skill 压成 zip 直接丢进来。
@@ -2098,6 +2146,13 @@ async def skills_import(request: Request, name: str = "", overwrite: int = 0) ->
 
     msg = f"导入 {len(imported)} 个技能" + (f"，跳过已存在的 {len(skipped)} 个：{'、'.join(skipped)}" if skipped else "")
     return {"ok": True, "imported": imported, "skipped": skipped, "message": msg}
+
+
+@app.get("/api/skills/hits")
+def skills_hits(limit: int = 20) -> dict[str, Any]:
+    """最近哪些技能被命中过（自动预加载 / 模型主动 load），用来判断描述写得准不准。"""
+    items = skills_store.hits(max(1, min(200, limit)))
+    return {"items": items, "count": len(items)}
 
 
 @app.get("/api/skills/detail")
@@ -2675,7 +2730,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
             # 命中就把技能正文直接拼进系统提示（没命中零开销），正文过长会截断。
             if _skill_index and use_tools and (config.get("skills") or {}).get("auto_load", True):
                 _auto_skill = skills_store.auto_context(
-                    message, int((config.get("skills") or {}).get("auto_load_limit", 4000))
+                    message,
+                    int((config.get("skills") or {}).get("auto_load_limit", 4000)),
+                    int((config.get("skills") or {}).get("auto_attach_chars", 2500)),
                 )
                 if _auto_skill:
                     sys_prompt = (sys_prompt + "\n\n" + _auto_skill).strip()
