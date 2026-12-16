@@ -284,6 +284,24 @@
   .mem-item{display:flex;gap:8px;align-items:flex-start;background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:8px 10px}
   .mem-item .mem-cat{flex:none;font-size:10px;color:var(--sub);border:1px solid var(--border);border-radius:6px;padding:1px 6px}
   .mem-item .mem-text{flex:1;font-size:12px;line-height:1.5;word-break:break-word}
+  /* 技能（Skills）：侧栏清单 + 查看器 */
+  .skill-list{display:flex;flex-direction:column;gap:4px;max-height:168px;overflow:auto}
+  .skill-item{padding:7px 8px;border:1px solid var(--border);border-radius:8px;background:var(--panel2);cursor:pointer}
+  .skill-item:hover{border-color:var(--accent,#7c5cff)}
+  .skill-item .sk-name{font-size:12.5px;color:var(--text);display:flex;align-items:center;gap:6px;word-break:break-word}
+  .skill-item .sk-desc{font-size:11px;color:var(--sub);line-height:1.45;margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .skill-item .sk-meta{font-size:10px;color:var(--sub);margin-top:4px;opacity:.85}
+  .skill-empty{font-size:11px;color:var(--sub);padding:2px 0;line-height:1.5}
+  .skill-panel{width:min(880px,94vw);height:min(82vh,780px);max-height:82vh}
+  .sk-head{font-size:11.5px;color:var(--sub);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;line-height:1.5}
+  .skill-view{display:flex;gap:12px;flex:1;min-height:0}
+  .skill-files{flex:none;width:186px;display:flex;flex-direction:column;gap:4px;overflow:auto;border-right:1px solid var(--border);padding-right:10px}
+  .skill-files .sk-file{font-size:11.5px;color:var(--sub);cursor:pointer;padding:5px 7px;border-radius:7px;word-break:break-all;line-height:1.45;border:1px solid transparent}
+  .skill-files .sk-file:hover{background:var(--panel2);color:var(--text)}
+  .skill-files .sk-file.active{background:var(--panel3);color:var(--text);border-color:var(--border)}
+  .skill-files .sk-file.main{color:var(--text)}
+  .skill-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
+  .skill-pre{margin:0;flex:1;overflow:auto;background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:12px;font-size:12px;line-height:1.7;white-space:pre-wrap;word-break:break-word;color:var(--text);font-family:ui-monospace,Consolas,Menlo,monospace}
   .mem-item .mem-del{flex:none;color:var(--sub);cursor:pointer;font-size:11px;line-height:1}
   .mem-item .mem-del:hover{color:var(--err)}
   .mem-empty{opacity:.5;font-size:12px;padding:6px 2px}
@@ -368,6 +386,17 @@
       <div class="rag-head"><span>文件（可读写）</span></div>
       <label class="rag-toggle"><input type="checkbox" id="fileToRag"> 上传时同时加入知识库</label>
       <div class="rag-list" id="fileList"></div>
+    </div>
+    <div class="rag-box" id="skillsBox">
+      <div class="rag-head">
+        <span>技能（<span id="skillCount">0</span>）</span>
+        <span style="display:flex;gap:8px;align-items:center">
+          <span class="rag-attach" id="skillRefresh" title="重新扫描 skills 目录">⟳</span>
+          <span class="rag-attach" id="skillOpenDir" title="技能目录位置">📁</span>
+        </span>
+      </div>
+      <div class="skill-empty" id="skillState">读取中…</div>
+      <div class="skill-list" id="skillList"></div>
     </div>
     <button class="pkg-btn" id="exportPkgBtn" title="把对话、知识库、文件与配置打成 zip，便于拷到另一台离线机器">📦 导出工作区（打包迁移）</button>
     <div class="conv-search">
@@ -578,6 +607,26 @@
   </div>
 </div>
 
+<div class="tool-modal hidden" id="skillModal">
+  <div class="tool-panel skill-panel">
+    <div class="tool-panel-head">
+      <h3 id="skillTitle">技能</h3>
+      <button class="tool-close" id="skillClose" type="button">✕</button>
+    </div>
+    <div class="sk-head" id="skillMeta"></div>
+    <div class="skill-view">
+      <div class="skill-files" id="skillFiles"></div>
+      <div class="skill-body">
+        <pre class="skill-pre" id="skillContent"></pre>
+        <div class="tool-actions">
+          <button class="tool-ghost" id="skillCopy" type="button">复制全文</button>
+          <button class="tool-ghost" id="skillToInput" type="button">填入输入框</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="tool-modal hidden" id="modelModal">
   <div class="tool-panel">
     <div class="tool-panel-head">
@@ -681,7 +730,7 @@
   </div>
 <script>
 const $ = id => document.getElementById(id);
-const state = { convId:null, messages:[], images:[], sending:false, ctl:null, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null, showArchived:false };
+const state = { convId:null, messages:[], images:[], sending:false, ctl:null, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null, showArchived:false, skills:[], skillCfg:{}, skillDir:'', skillCur:null };
 
 // ---------- Markdown ----------
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -1134,6 +1183,81 @@ async function delFile(name){
   if(!d.ok){alert('删除失败：'+(d.error||''));return;}
   loadFiles();
 }
+
+// ---------- 技能（skills/ 目录，只读） ----------
+async function loadSkills(force){
+  const box=$('skillList');
+  try{
+    const r=await fetch('/api/skills'+(force?'?reload=1':''));
+    const d=await r.json();
+    state.skills=d.items||[]; state.skillCfg=d.config||{}; state.skillDir=d.dir||'';
+    renderSkills();
+  }catch(e){
+    box.innerHTML='<div class="skill-empty">技能清单读取失败（服务未响应）</div>';
+  }
+}
+function renderSkills(){
+  const box=$('skillList'); box.innerHTML='';
+  const items=state.skills||[];
+  $('skillCount').textContent=items.length;
+  const cfg=state.skillCfg||{};
+  $('skillState').textContent = !items.length
+    ? 'skills 目录里还没有技能：放一个 <名称>/SKILL.md 即可，点 ⟳ 重扫。'
+    : (cfg.enabled===false ? '已在配置里关闭，不参与对话。'
+       : (cfg.auto_load===false ? '启用中：只注入清单，不自动预加载。' : '启用中：清单 + 描述命中即预加载。'));
+  items.forEach(it=>{
+    const el=document.createElement('div'); el.className='skill-item'; el.title='点开查看技能内容';
+    const kb=it.size?Math.max(1,Math.round(it.size/1024))+' KB':'';
+    el.innerHTML='<div class="sk-name">🧩 '+escapeHtml(it.name)+'</div>'
+      +'<div class="sk-desc">'+escapeHtml(it.description||'（无描述）')+'</div>'
+      +'<div class="sk-meta">'+(it.single_file?'单文件':'SKILL.md')+(it.attachments?' · 附件 '+it.attachments+' 个':'')+(kb?' · '+kb:'')+'</div>';
+    el.onclick=()=>openSkill(it.name,'');
+    box.appendChild(el);
+  });
+}
+async function openSkill(name,file){
+  const cur=(state.skills||[]).find(x=>x.name===name)||{};
+  state.skillCur={name,file:file||''};
+  $('skillTitle').textContent='技能 · '+name;
+  $('skillMeta').textContent=cur.description||'';
+  // 左列：正文 + 附件
+  const files=$('skillFiles'); files.innerHTML='';
+  const mk=(label,rel,main)=>{
+    const f=document.createElement('div');
+    f.className='sk-file'+(main?' main':'')+((state.skillCur.file===rel)?' active':'');
+    f.textContent=label; f.title=rel||'SKILL.md';
+    f.onclick=()=>openSkill(name,rel);
+    files.appendChild(f);
+  };
+  mk('📄 SKILL.md','');
+  (cur.attachment_list||[]).forEach(p=>mk('📎 '+p,p,false));
+  const box=$('skillContent'); box.textContent='读取中…';
+  $('skillModal').classList.remove('hidden');
+  try{
+    const r=await fetch('/api/skills/detail?name='+encodeURIComponent(name)+'&file='+encodeURIComponent(state.skillCur.file));
+    const d=await r.json();
+    const who=state.skillCur.file||'SKILL.md';
+    const head=`${who} · ${(d.chars||0).toLocaleString()} 字`;
+    box.textContent=d.content
+      ? head+'\n'+'─'.repeat(20)+'\n'+d.content
+      : (d.message||'（空文件）');
+    if(!d.ok&&!d.content) box.textContent=d.message||'读取失败';
+  }catch(e){ box.textContent='读取失败：'+e; }
+}
+function closeSkill(){ $('skillModal').classList.add('hidden'); }
+$('skillClose').onclick=closeSkill;
+$('skillRefresh').onclick=()=>loadSkills(true);
+$('skillOpenDir').onclick=()=>{ alert('技能目录：\n'+(state.skillDir||'（未知）')+'\n\n把技能文件夹放进该目录，然后点侧栏的 ⟳ 重新扫描。'); };
+$('skillCopy').onclick=async()=>{
+  try{ await navigator.clipboard.writeText($('skillContent').textContent); $('skillCopy').textContent='已复制'; setTimeout(()=>$('skillCopy').textContent='复制全文',1200); }
+  catch(e){ alert('复制失败，可手动选中内容复制'); }
+};
+$('skillToInput').onclick=()=>{
+  const t=$('skillContent').textContent||'';
+  const body=t.includes('────────────────────')?t.split('────────────────────').slice(1).join('────────────────────').trim():t;
+  $('input').value=(body.slice(0,4000));
+  closeSkill(); $('input').focus();
+};
 
 // ---------- 离线工具：翻译 / 摘要 ----------
 function openTool(kind, presetText){
@@ -2433,7 +2557,7 @@ async function refreshHealth(){
 })();
 
 // ---------- 初始化 ----------
-loadSettings(); loadWorkspaces().then(()=>{loadConversations(); loadDocs(); loadFiles();}); refreshHealth();
+loadSettings(); loadWorkspaces().then(()=>{loadConversations(); loadDocs(); loadFiles(); loadSkills();}); refreshHealth();
 setInterval(refreshHealth,3000);
 </script>
 </body>

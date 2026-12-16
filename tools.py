@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 import rag_store
 import web_search
 import file_tools
+import skills_store
 
 # name -> {"definition": dict, "handler": Callable}
 _REGISTRY: dict[str, dict] = {}
@@ -172,4 +173,43 @@ register_tool(
     },
     _write_file,
     True,
+)
+
+
+# ---------- 内置工具：技能（Skills） ----------
+def _list_skills(args: dict[str, Any], workspace_id: Optional[str], confirmed: bool = False) -> dict[str, Any]:
+    items = skills_store.scan()
+    if not items:
+        return {"answer": "skills/ 目录下没有可用技能。", "items": []}
+    lines = [f"- {it['name']}：{' '.join((it['description'] or '').split())[:200]}" for it in items]
+    return {"answer": "可用技能：\n" + "\n".join(lines), "items": [
+        {"name": it["name"], "description": it["description"], "rel": it["rel"]} for it in items
+    ]}
+
+
+def _load_skill(args: dict[str, Any], workspace_id: Optional[str], confirmed: bool = False) -> dict[str, Any]:
+    return skills_store.load(args.get("name") or "", args.get("file") or "")
+
+
+register_tool(
+    "list_skills",
+    "列出 skills/ 目录下的全部技能（名字 + 一句话描述）。不确定有哪些技能可用时先调用它。",
+    {"type": "object", "properties": {}},
+    _list_skills,
+    False,
+)
+
+register_tool(
+    "load_skill",
+    "按名字加载某个技能的完整说明（SKILL.md 正文）；技能里提到的附件用 file 参数读取，例如 file=\"references/xxx.md\"。",
+    {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "技能名，如 markdown-to-ppt"},
+            "file": {"type": "string", "description": "技能目录内的附件相对路径，留空则读 SKILL.md 正文"},
+        },
+        "required": ["name"],
+    },
+    _load_skill,
+    False,
 )

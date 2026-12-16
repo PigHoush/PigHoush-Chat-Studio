@@ -45,6 +45,7 @@ import memory_store
 import asr_store
 import draft_store
 import mcp_client
+import skills_store
 
 CONV_DIR = BASE_DIR / "conversations"
 WS_PATH = BASE_DIR / "workspaces.json"
@@ -53,7 +54,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.7"
+APP_VERSION = "0.6.8"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -1824,12 +1825,59 @@ def _local_tool_guidance(defs: list[dict[str, Any]]) -> str:
         "   示例：<tool_call>{\"name\": \"web_search\", \"arguments\": {\"query\": \"佛山今天天气\"}}</tool_call>",
         "3. 工具结果返回后，再依据结果用中文回答用户；不要编造工具结果。",
     ]
+    # 有技能时补一条硬规则：小模型容易「觉得会做」就直接答，白瞎了技能里的模板
+    if any(d.get("name") == "load_skill" for d in defs):
+        lines.append(
+            "4. 上面有「你可以调用技能」清单时：用户的要求只要与某个技能的描述相符，"
+            "必须先调用 load_skill 读出该技能全文，再严格按里面的步骤、模板与输出结构作答；"
+            "不要凭印象直接写。技能写到的附件用 load_skill 的 file 参数读取。"
+        )
     return "\n".join(lines)
 
 
 @app.get("/api/agent/tools")
 def agent_tools() -> dict[str, Any]:
     return {"items": tools.list_tool_definitions()}
+
+
+@app.get("/api/skills")
+def skills_list(reload: int = 0) -> dict[str, Any]:
+    """技能清单（只读）。reload=1 时强制重扫 skills/ 目录。"""
+    if reload:
+        skills_store.reload()
+    else:
+        skills_store.scan()
+    items = skills_store.summary()
+    cfg = config.get("skills") or {}
+    return {
+        "items": items,
+        "count": len(items),
+        "dir": str(skills_store.skills_dir()),
+        "config": {
+            "enabled": bool(cfg.get("enabled", True)),
+            "auto_load": bool(cfg.get("auto_load", True)),
+            "index_limit": int(cfg.get("index_limit", 2000)),
+            "auto_load_limit": int(cfg.get("auto_load_limit", 4000)),
+        },
+    }
+
+
+@app.get("/api/skills/detail")
+def skills_detail(name: str, file: str = "") -> dict[str, Any]:
+    """看技能里面到底写了什么（只读）：不传 file 读 SKILL.md 正文，传了读该附件。"""
+    res = skills_store.load(name, file)
+    body = res.get("content") or ""
+    item = next((x for x in skills_store.summary() if x["name"] == res.get("name")), None)
+    return {
+        "ok": bool(res.get("found")),
+        "name": res.get("name") or name,
+        "file": (file or "").replace("\\", "/"),
+        "content": body,
+        "chars": len(body),
+        "message": res.get("answer") or "",
+        "description": (item or {}).get("description", ""),
+        "attachments": (item or {}).get("attachment_list", []),
+    }
 
 
 @app.get("/api/mcp/status")
@@ -2369,6 +2417,15 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 sys_prompt = (sys_prompt + "\n\n参考资料（来自知识库，优先依据以下内容回答）：\n" + rag_context).strip()
             if memory_context:
                 sys_prompt = (sys_prompt + "\n\n用户长期记忆（以下为用户此前交代过的背景、项目设定与偏好，回答时结合使用）：\n" + memory_context).strip()
+            # 技能清单：只注入「名字 + 一句话描述」，正文由 load_skill 按需读；
+            # 没开工具时注入也没用（模型无法加载），所以跟着 use_tools 一起走。
+            _skill_index = ""
+            if use_tools and config.get("skills", {}).get("enabled", True):
+                _skill_index = skills_store.index_text(
+                    int((config.get("skills") or {}).get("index_limit", 2000))
+                )
+                if _skill_index:
+                    sys_prompt = (sys_prompt + "\n\n" + _skill_index).strip()
             if use_tools and tool_defs_raw:
                 sys_prompt = (sys_prompt + "\n\n" + _TOOL_IMAGE_NOTE).strip()
             # 本地模型：把工具清单与 <tool_call> 格式写进 system，走文本兜底解析；
@@ -2376,6 +2433,14 @@ async def chat_stream(req: Request) -> StreamingResponse:
             if use_tools and not is_cloud and tool_defs_raw:
                 guidance = _local_tool_guidance(tool_defs_raw)
                 sys_prompt = (sys_prompt + "\n\n" + guidance).strip()
+            # 技能命中即预加载：小模型不会主动调 load_skill，光给清单不保险；
+            # 命中就把技能正文直接拼进系统提示（没命中零开销），正文过长会截断。
+            if _skill_index and use_tools and (config.get("skills") or {}).get("auto_load", True):
+                _auto_skill = skills_store.auto_context(
+                    message, int((config.get("skills") or {}).get("auto_load_limit", 4000))
+                )
+                if _auto_skill:
+                    sys_prompt = (sys_prompt + "\n\n" + _auto_skill).strip()
             # 按 token 预算二次裁剪历史：避免系统提示 + 历史 + 本次输入撞 n_ctx 上限，
             # 超预算从最旧一轮剔除；预留 max_tokens 给本次回答。
             n_ctx = int(active_cfg.get("n_ctx", 8192))
