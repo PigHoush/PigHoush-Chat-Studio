@@ -53,7 +53,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.6"
+APP_VERSION = "0.6.7"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -262,10 +262,14 @@ def list_conversations(workspace_id: Optional[str] = None) -> list[dict[str, Any
                 "updated_at": data.get("updated_at", 0),
                 "count": len(msgs),
                 "preview": preview,
+                "pinned": bool(data.get("pinned")),
+                "archived": bool(data.get("archived")),
             })
         except Exception:
             continue
-    items.sort(key=lambda x: x.get("updated_at", 0), reverse=True)
+    # 置顶的浮在最上面，其余按更新时间倒序；归档的也返回，由前端折到列表底部
+    items.sort(key=lambda x: (bool(x.get("pinned")),
+                              float(x.get("updated_at") or 0)), reverse=True)
     return items
 
 
@@ -1899,6 +1903,86 @@ def conversations(workspace_id: Optional[str] = None) -> dict[str, Any]:
     return {"items": list_conversations(workspace_id)}
 
 
+@app.get("/api/conversations/search")
+def search_conversations(q: str = "", workspace_id: Optional[str] = None,
+                         limit: int = 20) -> dict[str, Any]:
+    """会话全文搜索：标题 + 每条消息正文，返回命中片段。
+
+    会话文件都在本地小文件，直接遍历比维护倒排索引省事；命中只保留前后各
+    一段上下文，前端点开就跳到那条会话。
+    """
+    keyword = (q or "").strip()
+    if not keyword:
+        return {"items": [], "keyword": ""}
+    needle = keyword.lower()
+    default_id = _default_workspace()["id"]
+    wid = workspace_id or default_id
+    out: list[dict[str, Any]] = []
+    for p in CONV_DIR.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("workspace_id", default_id) != wid:
+            continue
+        title = data.get("title", "新对话")
+        hits: list[dict[str, Any]] = []
+        for i, m in enumerate(data.get("messages", [])):
+            text = m.get("content") or ""
+            pos = text.lower().find(needle)
+            if pos < 0:
+                continue
+            start = max(0, pos - 24)
+            end = min(len(text), pos + len(needle) + 36)
+            hits.append({
+                "index": i,
+                "role": m.get("role") or "user",
+                "snippet": ("…" if start > 0 else "") + text[start:end].replace("\n", " ")
+                           + ("…" if end < len(text) else ""),
+            })
+            if len(hits) >= 6:
+                break
+        title_hit = needle in (title or "").lower()
+        if not hits and not title_hit:
+            continue
+        out.append({
+            "id": data.get("id", p.stem),
+            "title": title,
+            "updated_at": data.get("updated_at", 0),
+            "count": len(data.get("messages", [])),
+            "pinned": bool(data.get("pinned")),
+            "archived": bool(data.get("archived")),
+            "title_hit": title_hit,
+            "hits": hits,
+            "hit_count": len(hits),
+        })
+    out.sort(key=lambda x: (bool(x.get("pinned")), float(x.get("updated_at") or 0)), reverse=True)
+    return {"items": out[:max(1, min(int(limit or 20), 100))], "keyword": keyword}
+
+
+@app.patch("/api/conversations/{conv_id}")
+async def update_conversation(conv_id: str, req: Request) -> Any:
+    """改标题 / 置顶 / 归档。只动这三个字段，不碰消息。"""
+    data = get_conversation(conv_id)
+    if data is None:
+        return JSONResponse({"error": "会话不存在"}, status_code=404)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    if "title" in body:
+        title = (body.get("title") or "").strip()
+        if title:
+            data["title"] = title[:80]
+    for key in ("pinned", "archived"):
+        if key in body:
+            data[key] = bool(body.get(key))
+    # 改名/置顶/归档都不算内容更新，不推 updated_at，免得把旧会话顶到列表最前
+    save_conversation(data)
+    return {"ok": True, "id": data["id"], "title": data.get("title", ""),
+            "pinned": bool(data.get("pinned")), "archived": bool(data.get("archived"))}
+
+
 @app.get("/api/conversations/{conv_id}")
 def conversation_detail(conv_id: str) -> Any:
     data = get_conversation(conv_id)
@@ -2140,6 +2224,31 @@ async def chat_stream(req: Request) -> StreamingResponse:
 
     active_cfg = _active_model_cfg()
     vision = bool(active_cfg.get("vision"))
+
+    # ---- 重新生成 / 编辑后重发 ----
+    # 两者都是「先把会话截断到那一轮之前，再当成一次普通发送」：后面的落盘逻辑
+    # 照旧 append 用户消息 + 助手回答，存下来就是正确结果，不用第二套保存代码。
+    _regenerate = bool(body.get("regen"))
+    _edit_index = body.get("edit_index")
+    if _regenerate or _edit_index is not None:
+        _msgs = conv.get("messages", [])
+        if _regenerate:
+            _idx = next((i for i in range(len(_msgs) - 1, -1, -1)
+                         if _msgs[i].get("role") == "user"), None)
+            if _idx is not None:
+                message = (_msgs[_idx].get("content") or "").strip()
+                raw_images = _msgs[_idx].get("images") or []
+                conv["messages"] = _msgs[:_idx]
+        else:
+            try:
+                _idx = int(_edit_index)
+            except (TypeError, ValueError):
+                _idx = -1
+            if 0 <= _idx < len(_msgs) and _msgs[_idx].get("role") == "user":
+                # 编辑后的正文由前端放在 message 里；没带图就沿用该条原有的图
+                if not raw_images:
+                    raw_images = _msgs[_idx].get("images") or []
+                conv["messages"] = _msgs[:_idx]
 
     # 压缩并落盘本次图片（纯文字模型不收图）
     max_edge = int(settings.get("max_image_edge", 1024))

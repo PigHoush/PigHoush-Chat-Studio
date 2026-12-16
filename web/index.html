@@ -81,16 +81,33 @@
   .rag-chip{font-size:10px;color:var(--sub);background:var(--panel2);border-radius:6px;padding:2px 7px;cursor:pointer}
   .rag-chip.active{background:var(--panel3);color:var(--text)}
   .conv-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:4px}
-  .conv-item{padding:9px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+  .conv-item{padding:9px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent;position:relative}
   .conv-item:hover{background:var(--panel2)}
   .conv-item.active{background:var(--panel3);border-color:var(--border)}
   .conv-title{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .conv-preview{font-size:11px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
-  .conv-actions{float:right;display:flex;flex-direction:column;gap:8px;align-items:center;margin-left:8px}
+  /* 会话条目右侧动作：平时不占位，悬停/当前项才浮出来 */
+  .conv-actions{position:absolute;top:5px;right:6px;display:flex;gap:5px;align-items:center;opacity:0;transition:opacity .12s;padding:2px 6px;border-radius:6px;background:var(--panel2)}
+  .conv-item:hover .conv-actions,.conv-item.active .conv-actions{opacity:1}
+  .conv-item.active .conv-actions{background:var(--panel3)}
+  .conv-item.pinned{border-color:rgba(78,155,232,.35)}
+  .conv-item.archived{opacity:.6}
+  .conv-btn{color:var(--sub);font-size:12px;cursor:pointer;line-height:1}
+  .conv-btn:hover{color:var(--accent)}
+  .conv-btn.on{color:var(--accent)}
   .conv-del{color:var(--sub);font-size:12px;cursor:pointer;line-height:1}
   .conv-del:hover{color:var(--err)}
   .conv-export{color:var(--sub);font-size:12px;cursor:pointer;line-height:1}
   .conv-export:hover{color:var(--accent)}
+  .conv-search{display:flex;align-items:center;gap:6px;margin:0 0 6px}
+  .conv-search input{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:12px;padding:6px 8px;outline:none}
+  .conv-search input:focus{border-color:var(--accent)}
+  .conv-search-clear{color:var(--sub);cursor:pointer;font-size:12px;padding:2px 4px}
+  .conv-search-clear:hover{color:var(--err)}
+  .conv-hit{font-size:11px;color:var(--sub);margin-top:4px;line-height:1.45;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .conv-hit b{color:var(--accent);font-weight:600}
+  .conv-arch-head{margin:8px 0 2px;padding:5px 8px;font-size:11px;color:var(--sub);cursor:pointer;border-top:1px dashed var(--border);display:flex;justify-content:space-between}
+  .conv-arch-head:hover{color:var(--text)}
   /* 主区 */
   .main{flex:1;display:flex;flex-direction:column;min-width:0}
   .topbar{display:flex;align-items:center;gap:14px;padding:10px 16px;border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
@@ -353,6 +370,10 @@
       <div class="rag-list" id="fileList"></div>
     </div>
     <button class="pkg-btn" id="exportPkgBtn" title="把对话、知识库、文件与配置打成 zip，便于拷到另一台离线机器">📦 导出工作区（打包迁移）</button>
+    <div class="conv-search">
+      <input id="convSearch" type="search" placeholder="搜索对话内容…" autocomplete="off">
+      <span class="conv-search-clear" id="convSearchClear" title="清空搜索">✕</span>
+    </div>
     <div class="conv-list" id="convList"></div>
   </aside>
 
@@ -660,7 +681,7 @@
   </div>
 <script>
 const $ = id => document.getElementById(id);
-const state = { convId:null, messages:[], images:[], sending:false, ctl:null, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null };
+const state = { convId:null, messages:[], images:[], sending:false, ctl:null, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null, showArchived:false };
 
 // ---------- Markdown ----------
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -1344,17 +1365,84 @@ async function loadConversations(){
   const q=state.workspaceId?('?workspace_id='+encodeURIComponent(state.workspaceId)):'';
   const r=await fetch('/api/conversations'+q); const d=await r.json();
   const list=$('convList'); list.innerHTML='';
-  (d.items||[]).forEach(c=>{
+  const items=d.items||[];
+  const live=items.filter(c=>!c.archived), arch=items.filter(c=>c.archived);
+  live.forEach(c=>list.appendChild(convNode(c)));
+  if(arch.length){
+    const head=document.createElement('div');
+    head.className='conv-arch-head';
+    head.innerHTML=`<span>🗄 已归档（${arch.length}）</span><span>${state.showArchived?'收起':'展开'}</span>`;
+    head.onclick=()=>{state.showArchived=!state.showArchived; loadConversations();};
+    list.appendChild(head);
+    if(state.showArchived) arch.forEach(c=>list.appendChild(convNode(c)));
+  }
+}
+function convNode(c){
+  const el=document.createElement('div');
+  el.className='conv-item'+(c.id===state.convId?' active':'')+(c.pinned?' pinned':'')+(c.archived?' archived':'');
+  el.innerHTML=`<div class="conv-actions">`
+    +`<span class="conv-btn conv-rename" title="重命名">✎</span>`
+    +`<span class="conv-btn conv-pin${c.pinned?' on':''}" title="${c.pinned?'取消置顶':'置顶'}">📌</span>`
+    +`<span class="conv-btn conv-arch" title="${c.archived?'取消归档':'归档'}">${c.archived?'↩':'🗄'}</span>`
+    +`<span class="conv-export" title="保存聊天记录">⬇</span>`
+    +`<span class="conv-del" title="删除">✕</span>`
+    +`</div><div class="conv-title">${escapeHtml(c.title)}</div>`
+    +`<div class="conv-preview">${escapeHtml(c.preview||'')}</div>`;
+  el.onclick=e=>{
+    const t=e.target;
+    if(t.classList.contains('conv-del')){delConv(c.id);return}
+    if(t.classList.contains('conv-export')){exportConv(c.id);return}
+    if(t.classList.contains('conv-rename')){renameConv(c);return}
+    if(t.classList.contains('conv-pin')){patchConv(c.id,{pinned:!c.pinned});return}
+    if(t.classList.contains('conv-arch')){patchConv(c.id,{archived:!c.archived});return}
+    openConv(c.id)
+  };
+  return el;
+}
+async function patchConv(id, body){
+  await fetch('/api/conversations/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  loadConversations();
+}
+async function renameConv(c){
+  const t=prompt('重命名对话：', c.title||'');
+  if(t===null)return;
+  const v=t.trim(); if(!v)return;
+  await patchConv(c.id,{title:v});
+}
+// ---------- 会话全文搜索 ----------
+let convSearchTimer=null;
+function escRe(s){ return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'); }
+function hlConv(text,q){
+  const safe=escapeHtml(text||'');
+  if(!q)return safe;
+  try{ return safe.replace(new RegExp('('+escRe(escapeHtml(q))+')','gi'),'<b>$1</b>'); }
+  catch(e){ return safe; }
+}
+async function runConvSearch(q){
+  const ws=state.workspaceId?('&workspace_id='+encodeURIComponent(state.workspaceId)):'';
+  const r=await fetch('/api/conversations/search?q='+encodeURIComponent(q)+ws); const d=await r.json();
+  const list=$('convList'); list.innerHTML='';
+  const items=d.items||[];
+  if(!items.length){ list.innerHTML='<div class="conv-preview" style="padding:8px 10px">没有匹配的对话</div>'; return }
+  items.forEach(c=>{
     const el=document.createElement('div');
     el.className='conv-item'+(c.id===state.convId?' active':'');
-    el.innerHTML=`<div class="conv-actions"><span class="conv-del" title="删除">✕</span><span class="conv-export" title="保存聊天记录">⬇</span></div><div class="conv-title">${escapeHtml(c.title)}</div><div class="conv-preview">${escapeHtml(c.preview||'')}</div>`;
-    el.onclick=e=>{
-      if(e.target.classList.contains('conv-del')){delConv(c.id);return}
-      if(e.target.classList.contains('conv-export')){exportConv(c.id);return}
-      openConv(c.id)
-    };
+    const hits=(c.hits||[]).slice(0,3).map(h=>`<div class="conv-hit">${h.role==='user'?'我':'AI'}：${hlConv(h.snippet,q)}</div>`).join('');
+    const when=c.updated_at?new Date(c.updated_at*1000).toLocaleDateString():'';
+    el.innerHTML=`<div class="conv-title">${hlConv(c.title,q)}</div>`
+      +`<div class="conv-preview">${c.hit_count||0} 处命中${when?' · '+when:''}${c.archived?' · 已归档':''}</div>${hits}`;
+    el.onclick=()=>openConv(c.id);
     list.appendChild(el);
   });
+}
+if($('convSearch')){
+  $('convSearch').oninput=e=>{
+    const q=e.target.value.trim();
+    clearTimeout(convSearchTimer);
+    if(!q){ loadConversations(); return }
+    convSearchTimer=setTimeout(()=>runConvSearch(q),260);
+  };
+  $('convSearchClear').onclick=()=>{ $('convSearch').value=''; loadConversations(); };
 }
 async function openConv(id){
   const r=await fetch('/api/conversations/'+id); const d=await r.json();
@@ -1382,7 +1470,7 @@ function exportConv(id, format){
 }
 
 // ---------- 渲染 ----------
-function msgNode(m){
+function msgNode(m, idx){
   const el=document.createElement('div');
   el.className='msg '+m.role;
   const av=m.role==='user'?'我':'AI';
@@ -1405,6 +1493,17 @@ function msgNode(m){
     exp.className='msg-speak'; exp.title='导出成稿（文档 / 台本 / 分镜表）'; exp.textContent='📄';
     exp.onclick=(e)=>{ e.stopPropagation(); openDraftMenu(m.content, exp); };
     actions.append(sp, exp);
+    if(idx===state.messages.length-1 && !state.sending){
+      const rg=document.createElement('button');
+      rg.className='msg-speak msg-regen'; rg.title='重新生成这一条（丢弃当前回答，按同一提问再答一次）'; rg.textContent='🔄';
+      rg.onclick=()=>regenerate();
+      actions.appendChild(rg);
+    }
+  }else if(idx!==undefined && !state.sending){
+    const ed=document.createElement('button');
+    ed.className='msg-speak'; ed.title='编辑后重发（这条之后的内容会被截断）'; ed.textContent='✏️';
+    ed.onclick=()=>editAndResend(idx);
+    actions.appendChild(ed);
   }
   el.querySelector('.bubble').appendChild(actions);
   return el;
@@ -1414,12 +1513,35 @@ function renderAll(){
   [...box.children].forEach(c=>{ if(c.id!=='empty') c.remove(); });
   if(!state.messages.length){ $('empty').style.display='block'; box.scrollTop=box.scrollHeight; return }
   $('empty').style.display='none';
-  state.messages.forEach(m=>box.appendChild(msgNode(m)));
+  state.messages.forEach((m,i)=>box.appendChild(msgNode(m,i)));
   box.scrollTop=box.scrollHeight;
 }
 function appendMsg(m){
   $('empty').style.display='none';
-  const box=$('messages'); box.appendChild(msgNode(m)); box.scrollTop=box.scrollHeight;
+  const box=$('messages'); box.appendChild(msgNode(m, state.messages.length)); box.scrollTop=box.scrollHeight;
+}
+// ---------- 重新生成 / 编辑后重发 ----------
+async function regenerate(){
+  if(state.sending)return;
+  let last=-1;
+  for(let i=state.messages.length-1;i>=0;i--){ if(state.messages[i].role==='user'){ last=i; break } }
+  if(last<0){ alert('这条对话里还没有可重发的提问。'); return }
+  const u=state.messages[last];
+  state.messages=state.messages.slice(0,last); // 先抹掉旧提问与旧回答，后端同样会截断
+  renderAll();
+  await send({text:u.content||'', images:[...(u.images||[])], regen:true});
+}
+function editAndResend(idx){
+  if(state.sending)return;
+  const m=state.messages[idx];
+  if(!m||m.role!=='user')return;
+  const t=prompt('修改这条提问后重发（该条之后的内容会被截断）：', m.content||'');
+  if(t===null)return;
+  const v=t.trim();
+  if(!v)return;
+  state.messages=state.messages.slice(0,idx);
+  renderAll();
+  send({text:v, images:[...(m.images||[])], editIndex:idx});
 }
 
 // ---------- 引用 / 追问 ----------
@@ -1851,19 +1973,22 @@ document.addEventListener('mousedown',e=>{
 });
 
 // ---------- 发送 ----------
-async function send(){
-  const text=$('input').value.trim();
-  if(!text&&!state.images.length||state.sending)return;
-  const pendingImages=[...state.images];
+async function send(opts){
+  opts=opts||{};
+  const replay=(opts.regen===true)||(opts.editIndex!==undefined);
+  const text=(opts.text!==undefined?String(opts.text):$('input').value).trim();
+  const pendingImages=(opts.images!==undefined?[...opts.images]:[...state.images]);
+  if(!text&&!pendingImages.length||state.sending)return;
   if(!state.convId)await newConv();
   state.sending=true;
   // 生成中按钮不置灰，改成「停止」：长回答跑偏时能立刻掐掉，不用关页面
   const ctl=new AbortController(); state.ctl=ctl;
   $('sendBtn').disabled=false; $('sendBtn').textContent='停止'; $('sendBtn').classList.add('stop');
 
+  // 重发（regen/edit）同样是「先截断、再当一次普通发送」，区别只是不清输入框
   const userMsg={role:'user',content:text,images:pendingImages};
   appendMsg(userMsg); state.messages.push(userMsg);
-  state.images=[]; renderPreview(); $('input').value=''; clearQuote();
+  state.images=[]; renderPreview(); if(!replay) $('input').value=''; clearQuote();
 
   const aiMsg={role:'assistant',content:'',images:[],media:[],mem:[]};
   const aiNode=msgNode(aiMsg); $('messages').appendChild(aiNode);
@@ -1879,7 +2004,7 @@ async function send(){
     const resp=await fetch('/api/chat/stream',{
       method:'POST',headers:{'Content-Type':'application/json'},
       signal:ctl.signal,
-      body:JSON.stringify({conversation_id:state.convId, workspace_id:state.workspaceId, use_rag:$('ragEnabled').checked, use_tools:$('agentTools').checked, local_only:($('localOnly').checked || state.netMode==='local'), quoted:state.quoted, message:text, images:pendingImages, settings:readSettings()})
+      body:JSON.stringify({conversation_id:state.convId, workspace_id:state.workspaceId, use_rag:$('ragEnabled').checked, use_tools:$('agentTools').checked, local_only:($('localOnly').checked || state.netMode==='local'), quoted:state.quoted, message:text, images:pendingImages, settings:readSettings(), regen:opts.regen===true, ...(opts.editIndex!==undefined?{edit_index:opts.editIndex}:{})})
     });
     const reader=resp.body.getReader(); const dec=new TextDecoder(); let buf='';
     while(true){
@@ -1938,6 +2063,16 @@ async function send(){
   }
   state.sending=false; state.ctl=null;
   $('sendBtn').disabled=false; $('sendBtn').textContent='发送'; $('sendBtn').classList.remove('stop');
+  // 收尾后给刚答完的这条补上「重新生成」（只补按钮，不重绘，免把追问条和工具提示冲掉）
+  if(state.messages[state.messages.length-1]===aiMsg){
+    const acts=aiNode.querySelector('.msg-actions');
+    if(acts && !acts.querySelector('.msg-regen')){
+      const rg=document.createElement('button');
+      rg.className='msg-speak msg-regen'; rg.title='重新生成这一条（丢弃当前回答，按同一提问再答一次）'; rg.textContent='🔄';
+      rg.onclick=()=>regenerate();
+      acts.appendChild(rg);
+    }
+  }
   loadConversations();
 }
 function stopStream(){
