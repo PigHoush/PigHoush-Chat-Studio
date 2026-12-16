@@ -1785,7 +1785,7 @@ function msgNode(m, idx){
   const srcHtml=m.sources?sourcesBlock(m.sources,m.sourceQuery||''):'';
   const stopHtml=m.interrupted?'<span class="stop-tag" title="这条回答是被手动停止的，只保存了已生成的部分">已停止</span>':'';
   el.innerHTML=`<div class="avatar">${av}</div><div class="bubble"><div class="bubble-body">${imgs}${media}${bodyHtml}${stopHtml}${srcHtml}</div></div>`;
-  el.appendChild(buildActions(m, idx));
+  el.querySelector('.bubble').appendChild(buildActions(m, idx));
   return el;
 }
 // 消息底下的按钮组：引用 / 朗读 / 导出 / 重生成 / 编辑重发 / 分叉
