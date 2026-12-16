@@ -190,6 +190,23 @@
   .bubble code{background:var(--panel3);padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:12.5px}
   .bubble .code code{background:none;padding:0}
   .li{padding-left:6px}
+  /* Markdown 渲染块 */
+  .md-p{margin:4px 0}
+  .md-p:first-child{margin-top:0}
+  .md-h{margin:12px 0 6px;font-weight:600;line-height:1.4}
+  .md-h1{font-size:1.32em}
+  .md-h2{font-size:1.2em}
+  .md-h3{font-size:1.09em}
+  .md-h4{font-size:1em;color:var(--sub)}
+  .md-ul,.md-ol{margin:6px 0;padding-left:20px}
+  .md-ul li,.md-ol li{margin:3px 0;line-height:1.6}
+  .md-quote{margin:8px 0;padding:6px 11px;border-left:3px solid var(--accent);background:var(--panel2);border-radius:0 8px 8px 0;color:var(--sub)}
+  .md-hr{border:none;border-top:1px solid var(--border);margin:12px 0}
+  .md-table{overflow-x:auto;margin:8px 0}
+  .md-table table{border-collapse:collapse;font-size:12.5px;min-width:50%}
+  .md-table th,.md-table td{border:1px solid var(--border);padding:5px 9px;text-align:left;vertical-align:top}
+  .md-table th{background:var(--panel3);font-weight:600;white-space:nowrap}
+  .bubble a{color:var(--accent);text-decoration:underline}
   .li::before{content:"·";color:var(--sub);margin-right:6px}
   .empty{margin:auto;text-align:center;color:var(--sub)}
   .empty h2{font-size:18px;color:var(--text);margin-bottom:8px}
@@ -970,15 +987,62 @@ window.sizeGo=function(el){
     .catch(()=>{});
 };
 function renderMd(src){
-  let blocks=[];
-  let html=escapeHtml(src).replace(/```([\s\S]*?)```/g,(m,code)=>{blocks.push('<div class="code">'+escapeHtml(code.replace(/^\n/,''))+'</div>');return '\x00'+(blocks.length-1)+'\x00'});
-  html=html.replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
-  html=html.split('\n').map(line=>{
-    if(/^\s*[-•]\s+/.test(line))return '<div class="li">'+line.replace(/^\s*[-•]\s+/,'')+'</div>';
-    return line;
-  }).join('\n').replace(/\n/g,'<br>');
-  html=html.replace(/\x00(\d+)\x00/g,(m,i)=>blocks[+i]);
-  return html;
+  // 先整体转义，后面拼的都是自家标签，杜绝注入
+  const codeBlocks=[];
+  const text=escapeHtml(String(src==null?'':src)).replace(/```([\s\S]*?)```/g,(m,code)=>{
+    codeBlocks.push('<div class="code">'+code.replace(/^\n/,'')+'</div>');   // 已整体转义过，别二次转义
+    return '\x00C'+(codeBlocks.length-1)+'\x00';
+  });
+  // 行内：行内码 → 粗体 → 链接（只放行 http/https，防 javascript: 之类）
+  const inline=s=>String(s)
+    .replace(/`([^`\n]+)`/g,'<code>$1</code>')
+    .replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>')
+    .replace(/\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+
+  const lines=text.split('\n');
+  const out=[];
+  let para=[];
+  const flush=()=>{ if(para.length){ out.push('<div class="md-p">'+inline(para.join('<br>'))+'</div>'); para=[]; } };
+  const cells=r=>r.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(c=>c.trim());
+  let i=0;
+  while(i<lines.length){
+    const line=lines[i], t=line.trim();
+    if(/^\x00C\d+\x00$/.test(t)){ flush(); out.push(t); i++; continue; }               // 代码块占位
+    if(!t){ flush(); i++; continue; }                                                   // 空行断段
+    if(/^(-{3,}|\*{3,}|_{3,})$/.test(t)){ flush(); out.push('<hr class="md-hr">'); i++; continue; }
+    let m=t.match(/^(#{1,6})\s+(.*)$/);                                                 // 标题
+    if(m){ flush(); const lv=Math.min(m[1].length,4); out.push('<div class="md-h md-h'+lv+'">'+inline(m[2].replace(/\s*#+\s*$/,''))+'</div>'); i++; continue; }
+    if(/\|/.test(t) && i+1<lines.length && /-/.test(lines[i+1]) && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i+1])){  // 表格
+      flush();
+      const head=cells(t);
+      const al=cells(lines[i+1]).map(c=>/^:-+:$/.test(c)?'center':/^-+:$/.test(c)?'right':/^:-+$/.test(c)?'left':'');
+      i+=2;
+      const rows=[];
+      while(i<lines.length && lines[i].trim() && /\|/.test(lines[i])){ rows.push(cells(lines[i])); i++; }
+      const style=k=>al[k]?' style="text-align:'+al[k]+'"':'';
+      let tb='<div class="md-table"><table><thead><tr>'+head.map((c,k)=>'<th'+style(k)+'>'+inline(c)+'</th>').join('')+'</tr></thead><tbody>';
+      rows.forEach(r=>{ tb+='<tr>'+r.map((c,k)=>'<td'+style(k)+'>'+inline(c)+'</td>').join('')+'</tr>'; });
+      out.push(tb+'</tbody></table></div>'); continue;
+    }
+    if(/^&gt;\s?/.test(t)){                                                             // 引用（> 已转义成 &gt;）
+      flush(); const q=[];
+      while(i<lines.length && /^\s*&gt;\s?/.test(lines[i])){ q.push(lines[i].replace(/^\s*&gt;\s?/,'')); i++; }
+      out.push('<div class="md-quote">'+inline(q.join('<br>'))+'</div>'); continue;
+    }
+    if(/^\s*[-*•]\s+/.test(line)){                                                      // 无序列表
+      flush(); const items=[];
+      while(i<lines.length && /^\s*[-*•]\s+/.test(lines[i])){ items.push(lines[i].replace(/^\s*[-*•]\s+/,'')); i++; }
+      out.push('<ul class="md-ul">'+items.map(x=>'<li>'+inline(x)+'</li>').join('')+'</ul>'); continue;
+    }
+    if(/^\s*\d+[.)]\s+/.test(line)){                                                    // 有序列表
+      flush(); const items=[];
+      while(i<lines.length && /^\s*\d+[.)]\s+/.test(lines[i])){ items.push(lines[i].replace(/^\s*\d+[.)]\s+/,'')); i++; }
+      out.push('<ol class="md-ol">'+items.map(x=>'<li>'+inline(x)+'</li>').join('')+'</ol>'); continue;
+    }
+    para.push(line); i++;
+  }
+  flush();
+  return out.join('').replace(/\x00C(\d+)\x00/g,(m,k)=>codeBlocks[+k]);
 }
 
 function highlightKw(text, query){
@@ -2568,7 +2632,18 @@ $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sen
 
 // ---------- 监控与状态 ----------
 async function refreshHealth(){
-  const r=await fetch('/api/health'); const d=await r.json();
+  let d;
+  try{
+    const r=await fetch('/api/health');
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    d=await r.json();
+  }catch(err){
+    // 服务重启 / 断线时不要把异常抛到控制台，界面上直接说清楚
+    $('modelDot').className='dot';
+    $('modelStatus').textContent='服务连接中断';
+    $('modelStatus').title='取 /api/health 失败：'+String((err&&err.message)||err)+'（服务重启后会自动恢复）';
+    return;
+  }
   const en=d.engine||{};
   $('modelDot').className='dot'+(en.loaded?' on':'');
   const prov=en.provider==='openai_compatible'?'云端':'本地';
