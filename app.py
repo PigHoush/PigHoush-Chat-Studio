@@ -54,7 +54,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.8"
+APP_VERSION = "0.6.9"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -1825,8 +1825,8 @@ def _local_tool_guidance(defs: list[dict[str, Any]]) -> str:
         "   示例：<tool_call>{\"name\": \"web_search\", \"arguments\": {\"query\": \"佛山今天天气\"}}</tool_call>",
         "3. 工具结果返回后，再依据结果用中文回答用户；不要编造工具结果。",
     ]
-    # 有技能时补一条硬规则：小模型容易「觉得会做」就直接答，白瞎了技能里的模板
-    if any(d.get("name") == "load_skill" for d in defs):
+    # 真装了技能才补这条硬规则：一个技能都没有时写了也是让模型白调一轮 load_skill
+    if any(d.get("name") == "load_skill" for d in defs) and skills_store.scan():
         lines.append(
             "4. 上面有「你可以调用技能」清单时：用户的要求只要与某个技能的描述相符，"
             "必须先调用 load_skill 读出该技能全文，再严格按里面的步骤、模板与输出结构作答；"
@@ -2420,7 +2420,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
             # 技能清单：只注入「名字 + 一句话描述」，正文由 load_skill 按需读；
             # 没开工具时注入也没用（模型无法加载），所以跟着 use_tools 一起走。
             _skill_index = ""
-            if use_tools and config.get("skills", {}).get("enabled", True):
+            if use_tools and (config.get("skills") or {}).get("enabled", True):
                 _skill_index = skills_store.index_text(
                     int((config.get("skills") or {}).get("index_limit", 2000))
                 )

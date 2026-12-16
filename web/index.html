@@ -1204,7 +1204,8 @@ function renderSkills(){
   $('skillState').textContent = !items.length
     ? 'skills 目录里还没有技能：放一个 <名称>/SKILL.md 即可，点 ⟳ 重扫。'
     : (cfg.enabled===false ? '已在配置里关闭，不参与对话。'
-       : (cfg.auto_load===false ? '启用中：只注入清单，不自动预加载。' : '启用中：清单 + 描述命中即预加载。'));
+       : (cfg.auto_load===false ? '启用中：只注入清单；需勾选「Agent 工具调用」才生效。'
+          : '启用中：清单 + 描述命中即预加载；需勾选「Agent 工具调用」才生效。'));
   items.forEach(it=>{
     const el=document.createElement('div'); el.className='skill-item'; el.title='点开查看技能内容';
     const kb=it.size?Math.max(1,Math.round(it.size/1024))+' KB':'';

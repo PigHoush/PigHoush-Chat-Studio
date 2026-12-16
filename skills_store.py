@@ -16,6 +16,7 @@ front matter 缺失时：目录型技能退回「一级标题当名字、首段�
 安全边界：
 - 只读，不写不删不执行；所有路径限定在该技能自己的目录内，越界拒绝。
 - 只认文本扩展名，单文件读取上限 512KB。
+- 统一按 `utf-8-sig` 读：Windows 记事本存出来的带 BOM 文件也能正常解析。
 """
 import re
 from pathlib import Path
@@ -30,7 +31,9 @@ _TEXT_EXTS = {
     ".html", ".js", ".ts", ".xml", ".toml", ".sh", ".ps1", ".bat",
 }
 _READ_LIMIT = 512 * 1024     # 单个附件读取上限
-_BODY_LIMIT = 16000          # 正文返回上限（超出截断并提示分段读）
+# 正文返回上限：app.py 回灌工具结果时会在 12000 字处硬截断，这里留出 JSON 包装的余量，
+# 让「已截断」的说明由我们自己给出，而不是被外层无声切断。
+_BODY_LIMIT = 11000
 _INDEX_LIMIT = 2000          # 注入系统提示的技能清单字数上限
 _MAX_ATTACH = 30             # 附件清单最多列多少项
 _SKIP_DIRS = {"__pycache__", "node_modules", "assets"}  # assets 仍可读，只是不当作技能根继续下钻
@@ -42,6 +45,15 @@ def skills_dir() -> Path:
     d = (BASE_DIR / "skills").resolve()
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _read_text(path: Path) -> str:
+    """统一入口：吃掉 UTF-8 BOM。
+
+    记事本存「UTF-8」会写 BOM，`text.startswith("---")` 就永远不成立，
+    front matter 整块失效、单文件技能甚至直接被跳过，所以所有读取都走这里。
+    """
+    return path.read_text(encoding="utf-8-sig", errors="replace")
 
 
 # ---------- front matter 解析 ----------
@@ -172,7 +184,7 @@ def _find_skill_files(root: Path) -> list[Path]:
         if p.name.lower() in SKILL_FILE_NAMES or p.suffix.lower() != ".md":
             continue
         try:
-            head = p.read_text(encoding="utf-8", errors="replace")[:2000]
+            head = _read_text(p)[:2000]
         except OSError:
             continue
         if head.startswith("---") and re.search(r"(?m)^name\s*:", head):
@@ -182,7 +194,7 @@ def _find_skill_files(root: Path) -> list[Path]:
 
 def _build_item(path: Path, root: Path) -> Optional[dict[str, Any]]:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _read_text(path)
     except OSError:
         return None
     meta, body = _parse_front_matter(text)
@@ -203,8 +215,15 @@ def _build_item(path: Path, root: Path) -> Optional[dict[str, Any]]:
         for p in sorted(path.parent.rglob("*")):
             if not p.is_file() or p == path:
                 continue
+            # 子技能的 SKILL.md 不当作父技能的附件；图片等非文本也列不进来（读不了）
+            if p.name.lower() in SKILL_FILE_NAMES or p.suffix.lower() not in _TEXT_EXTS:
+                continue
+            try:
+                size = p.stat().st_size
+            except OSError:
+                continue
             rel = p.relative_to(path.parent).as_posix()
-            attach.append({"path": rel, "size": p.stat().st_size})
+            attach.append({"path": rel, "size": size})
             if len(attach) >= _MAX_ATTACH:
                 break
     return {
@@ -231,10 +250,18 @@ def scan(force: bool = False) -> list[dict[str, Any]]:
         item = _build_item(p, root)
         if not item:
             continue
-        key = item["name"].lower()
-        if key in seen:
-            continue
-        seen.add(key)
+        # 同名技能不静默丢弃：后来的补一个「（目录名）」后缀，
+        # 这样两个都能在侧栏看到、也都能被 load_skill 准确点到。
+        base_name = item["name"]
+        if base_name.lower() in seen:
+            parent = Path(item["rel"]).parent.name
+            cand = f"{base_name}（{parent}）" if parent and parent != Path(item["rel"]).name else base_name
+            n = 2
+            while cand.lower() in seen:
+                cand = f"{base_name}（{parent}-{n}）"
+                n += 1
+            item["name"] = cand
+        seen.add(item["name"].lower())
         items.append(item)
     items.sort(key=lambda x: x["name"].lower())
     _cache["sig"], _cache["items"] = sig, items
@@ -280,7 +307,10 @@ def _find(name: str) -> Optional[dict[str, Any]]:
         if it["name"].lower() == key:
             return it
     for it in items:
-        if Path(it["path"]).parent.name.lower() == key or Path(it["rel"]).stem.lower() == key:
+        # 单文件技能才用文件名当别名；目录型的 rel 是 SKILL.md，
+        # 拿它的 stem 当别名会让 load_skill("skill") 命中列表里第一个技能。
+        alias = Path(it["rel"]).stem.lower() if it["single_file"] else ""
+        if Path(it["path"]).parent.name.lower() == key or (alias and alias == key):
             return it
     for it in items:                       # 宽松匹配：包含即算，方便模型少踩空
         if key in it["name"].lower():
@@ -298,7 +328,7 @@ def load(name: str, rel_file: str = "") -> dict[str, Any]:
     rel = (rel_file or "").strip().replace("\\", "/").lstrip("/")
     if not rel:
         try:
-            text = Path(item["path"]).read_text(encoding="utf-8", errors="replace")
+            text = _read_text(Path(item["path"]))
         except OSError as exc:
             return {"answer": f"技能文件读取失败：{exc}", "found": True}
         _, body = _parse_front_matter(text)
@@ -316,6 +346,12 @@ def load(name: str, rel_file: str = "") -> dict[str, Any]:
             "attachments": attach,
         }
 
+    # 单文件技能没有自己的目录，base 会是整个 skills/ 根，
+    # 那样 file 参数就能读到别人的技能文件——直接拒绝，别留这个口子。
+    if item.get("single_file"):
+        return {"answer": f"技能「{item['name']}」是单文件技能，没有附件可读；正文已在上一次返回里。",
+                "found": True, "name": item["name"]}
+
     base = Path(item["dir"]).resolve()
     target = (base / rel).resolve()
     if not target.is_relative_to(base):
@@ -327,7 +363,7 @@ def load(name: str, rel_file: str = "") -> dict[str, Any]:
         return {"answer": f"附件不存在：{rel}。该技能现有附件：{attach}", "found": True}
     if target.stat().st_size > _READ_LIMIT:
         return {"answer": f"附件超过读取上限 {_READ_LIMIT // 1024}KB，已拒绝。", "found": True}
-    text = target.read_text(encoding="utf-8", errors="replace")
+    text = _read_text(target)
     truncated = len(text) > _BODY_LIMIT
     if truncated:
         text = text[:_BODY_LIMIT]
@@ -355,9 +391,10 @@ def match(text: str, top_k: int = 1, min_score: float = 0.1, min_overlap: int = 
     小模型（9B 级）常「觉得自己会做」就不去加载技能，光靠系统提示里的清单不保险。
     这里做一次确定性匹配，命中的技能名直接写进本轮提示，模型就不用自己挑名字了。
 
-    打分 = 共同二元组数 / min(描述长度, 60)，同时要求绝对重合数 ≥ 6：
+    打分 = 共同二元组数 / min(描述长度, 60)，同时要求绝对重合数达标：
     问题越长分母不跟着膨胀，否则「写了一整段素材 + 顺口说要纪要」这种就会被稀释掉。
-    实测（示例技能）正例重合 7~21、负例 0~3，阈值取 6 分得开；宁可漏判也别乱塞。
+    重合门槛对短描述放宽（描述只有十几个二元组时，固定要 6 个等于永远命不中），
+    但仍要求分数 ≥ 0.1，宁可漏判也别乱塞。
     """
     t = _bigrams(text)
     if len(t) < 4:
@@ -367,8 +404,11 @@ def match(text: str, top_k: int = 1, min_score: float = 0.1, min_overlap: int = 
         d = _bigrams(it["name"] + " " + (it["description"] or ""))
         if not d:
             continue
+        # 描述越短，二元组总数越少：门槛随之降到自身的一半（下限 3），
+        # 否则「天气预报 / 查今天天气」这种短语技能永远走不到预加载。
+        need = min(min_overlap, max(3, len(d) // 2))
         inter = len(t & d)
-        if inter < min_overlap:
+        if inter < need:
             continue
         score = inter / max(1, min(len(d), 60))
         if score < min_score:
@@ -392,7 +432,7 @@ def auto_context(text: str, limit: int = 4000) -> str:
     if not item:
         return ""
     try:
-        raw = Path(item["path"]).read_text(encoding="utf-8", errors="replace")
+        raw = _read_text(Path(item["path"]))
     except OSError:
         return ""
     _, body = _parse_front_matter(raw)
@@ -414,9 +454,10 @@ def summary() -> list[dict[str, Any]]:
     out = []
     for it in scan():
         try:
-            size = Path(it["path"]).stat().st_size
+            st = Path(it["path"]).stat()
+            size, mtime = st.st_size, st.st_mtime
         except OSError:
-            size = 0
+            size, mtime = 0, 0
         out.append({
             "name": it["name"],
             "description": it["description"],
@@ -425,6 +466,6 @@ def summary() -> list[dict[str, Any]]:
             "attachments": len(it["attachments"]),
             "attachment_list": [a["path"] for a in it["attachments"]],
             "size": size,
-            "mtime": Path(it["path"]).stat().st_mtime if size else 0,
+            "mtime": mtime,
         })
     return out
