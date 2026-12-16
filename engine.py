@@ -262,6 +262,11 @@ class Engine:
         self._stream_pool = futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="llm-stream"
         )
+        # 正在进行的本地生成的中断开关。本地推理是进程内 llama.cpp，上层把生成器
+        # 关掉只是不取队列了，worker 线程照样一路解码到底、还占着 _infer_lock，
+        # 所以「停止生成」必须在这里置位，worker 才会主动放弃剩下的 token。
+        self._cancel_lock = threading.Lock()
+        self._active_cancel: Optional[threading.Event] = None
         self.llm: Optional[Llama] = None
         self._settings: Optional[dict] = None
         self._cloud: Optional[dict] = None
@@ -697,12 +702,26 @@ class Engine:
         # 唯一的工作线程，主线程只从队列取字：无论上层在哪条线程 next()，
         # 锁都在 worker 线程内部成对持有，不会跨线程释放。
         q: queue.Queue = queue.Queue()
+        cancel = threading.Event()
+        with self._cancel_lock:
+            self._active_cancel = cancel
 
         def _worker() -> None:
             try:
                 with self._infer_lock:
+                    if cancel.is_set():
+                        return
                     stream = llm.create_chat_completion(**kwargs)
                     for chunk in stream:
+                        if cancel.is_set():
+                            # 用户点了停止：关掉 llama.cpp 的流，剩余 token 不再算
+                            try:
+                                close_stream = getattr(stream, "close", None)
+                                if close_stream is not None:
+                                    close_stream()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            break
                         try:
                             piece = chunk["choices"][0]["delta"].get("content")
                         except (KeyError, IndexError, TypeError):
@@ -710,8 +729,12 @@ class Engine:
                         if piece:
                             q.put(("delta", piece))
             except BaseException as exc:  # noqa: BLE001
-                q.put(("error", exc))
+                if not cancel.is_set():
+                    q.put(("error", exc))
             finally:
+                with self._cancel_lock:
+                    if self._active_cancel is cancel:
+                        self._active_cancel = None
                 q.put(("done", None))
 
         self._stream_pool.submit(_worker)
@@ -724,6 +747,15 @@ class Engine:
                 raise payload
             else:
                 return
+
+    def cancel(self) -> bool:
+        """中断正在进行的本地生成（「停止生成」用）。没有在跑就返回 False。"""
+        with self._cancel_lock:
+            ev = self._active_cancel
+        if ev is None:
+            return False
+        ev.set()
+        return True
 
     def chat(self, messages: list[dict], settings: dict) -> str:
         if self._cloud is not None:

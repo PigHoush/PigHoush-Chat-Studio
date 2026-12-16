@@ -207,6 +207,10 @@
   .send-btn{background:var(--accent);color:#fff;border:none;border-radius:10px;padding:9px 22px;cursor:pointer;font-size:13px;font-weight:600}
   html:not([data-theme="light"]) .send-btn{background:linear-gradient(135deg,#4E9BE8 0%,#3A82D6 100%)}
   .send-btn:disabled{opacity:.5;cursor:not-allowed}
+  /* 生成中：按钮变成「停止」，红底加个小方块，跟发送态一眼能分清 */
+  html:not([data-theme="light"]) .send-btn.stop{background:linear-gradient(135deg,#D9534F 0%,#C9302C 100%)}
+  .send-btn.stop{background:#C9302C}
+  .stop-tag{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:6px;font-size:11px;background:rgba(201,48,44,.14);color:#C9302C;vertical-align:middle}
   /* 参数面板 */
   .settings{position:fixed;top:0;right:0;height:100vh;width:300px;background:var(--panel);border-left:1px solid var(--border);padding:18px;overflow-y:auto;z-index:20;transform:translateX(0)}
   .settings.hidden{transform:translateX(100%);transition:transform .2s}
@@ -656,7 +660,7 @@
   </div>
 <script>
 const $ = id => document.getElementById(id);
-const state = { convId:null, messages:[], images:[], sending:false, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null };
+const state = { convId:null, messages:[], images:[], sending:false, ctl:null, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null };
 
 // ---------- Markdown ----------
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -1386,7 +1390,8 @@ function msgNode(m){
   const media=mediaBlock(m.media);
   const bodyHtml=m.role==='assistant'?renderMd(m.content):escapeHtml(m.content);
   const srcHtml=m.sources?sourcesBlock(m.sources,m.sourceQuery||''):'';
-  el.innerHTML=`<div class="avatar">${av}</div><div class="bubble">${imgs}${media}${bodyHtml}${srcHtml}</div>`;
+  const stopHtml=m.interrupted?'<span class="stop-tag" title="这条回答是被手动停止的，只保存了已生成的部分">已停止</span>':'';
+  el.innerHTML=`<div class="avatar">${av}</div><div class="bubble">${imgs}${media}${bodyHtml}${stopHtml}${srcHtml}</div>`;
   const actions=document.createElement('div'); actions.className='msg-actions';
   const quote=document.createElement('button');
   quote.className='msg-speak'; quote.title='引用这条继续追问'; quote.textContent='💬';
@@ -1851,7 +1856,10 @@ async function send(){
   if(!text&&!state.images.length||state.sending)return;
   const pendingImages=[...state.images];
   if(!state.convId)await newConv();
-  state.sending=true; $('sendBtn').disabled=true;
+  state.sending=true;
+  // 生成中按钮不置灰，改成「停止」：长回答跑偏时能立刻掐掉，不用关页面
+  const ctl=new AbortController(); state.ctl=ctl;
+  $('sendBtn').disabled=false; $('sendBtn').textContent='停止'; $('sendBtn').classList.add('stop');
 
   const userMsg={role:'user',content:text,images:pendingImages};
   appendMsg(userMsg); state.messages.push(userMsg);
@@ -1862,16 +1870,18 @@ async function send(){
   const bubble=aiNode.querySelector('.bubble');
   let toolTip='';
   let waitTimer=null;
+  let answer='';
+  // 出图这类工具一跑就是几十秒，期间没有字流，靠走秒让用户知道没卡死
+  const repaint=()=>{bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+mediaBlock(aiMsg.media)+renderMd(answer)+(aiMsg.interrupted?'<span class="stop-tag" title="手动停止，只保存了已生成的部分">已停止</span>':'')+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'')+memBlock(aiMsg.mem); $('messages').scrollTop=$('messages').scrollHeight;};
+  const stopWait=()=>{ if(waitTimer){ clearInterval(waitTimer); waitTimer=null; } };
 
   try{
     const resp=await fetch('/api/chat/stream',{
       method:'POST',headers:{'Content-Type':'application/json'},
+      signal:ctl.signal,
       body:JSON.stringify({conversation_id:state.convId, workspace_id:state.workspaceId, use_rag:$('ragEnabled').checked, use_tools:$('agentTools').checked, local_only:($('localOnly').checked || state.netMode==='local'), quoted:state.quoted, message:text, images:pendingImages, settings:readSettings()})
     });
-    const reader=resp.body.getReader(); const dec=new TextDecoder(); let buf=''; let answer='';
-    // 出图这类工具一跑就是几十秒，期间没有字流，靠走秒让用户知道没卡死
-    const repaint=()=>{bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+mediaBlock(aiMsg.media)+renderMd(answer)+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'')+memBlock(aiMsg.mem); $('messages').scrollTop=$('messages').scrollHeight;};
-    const stopWait=()=>{ if(waitTimer){ clearInterval(waitTimer); waitTimer=null; } };
+    const reader=resp.body.getReader(); const dec=new TextDecoder(); let buf='';
     while(true){
       const {done,value}=await reader.read(); if(done)break;
       buf+=dec.decode(value,{stream:true});
@@ -1911,14 +1921,33 @@ async function send(){
         }
         else if(json.type==='done'){stopWait(); answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg); repaint();}
         else if(json.type==='followups'){ renderFollowups(aiNode, json.items||[]); }
+        else if(json.type==='cancelled'){stopWait(); answer=json.partial||answer; aiMsg.content=answer; aiMsg.interrupted=true; if(!state.messages.includes(aiMsg)) state.messages.push(aiMsg); repaint();}
         else if(json.type==='error'){stopWait(); bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(json.error)}</span>`;}
       }
     }
-  }catch(err){stopWait(); bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(String(err))}</span>`}
-  state.sending=false; $('sendBtn').disabled=false;
+  }catch(err){
+    stopWait();
+    if(err && err.name==='AbortError'){
+      // 手动停止：不弹错误，把已经吐出来的文字留在气泡里并打上「已停止」
+      aiMsg.content=answer; aiMsg.interrupted=true;
+      if(!state.messages.includes(aiMsg)) state.messages.push(aiMsg);
+      repaint();
+    }else{
+      bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(String(err))}</span>`;
+    }
+  }
+  state.sending=false; state.ctl=null;
+  $('sendBtn').disabled=false; $('sendBtn').textContent='发送'; $('sendBtn').classList.remove('stop');
   loadConversations();
 }
-$('sendBtn').onclick=send;
+function stopStream(){
+  // abort 掉 SSE 连接：后端轮询到断开就停解码，已生成的部分按「中断」落盘
+  if(state.ctl){ try{ state.ctl.abort(); }catch(e){} }
+}
+$('sendBtn').onclick=()=>{ if(state.sending){ stopStream(); } else { send(); } };
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape' && state.sending){ e.preventDefault(); stopStream(); }
+});
 $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
 
 // ---------- 监控与状态 ----------

@@ -53,7 +53,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.4"
+APP_VERSION = "0.6.6"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -1166,9 +1166,36 @@ def delete_preset(pid: str) -> dict[str, Any]:
     return {"ok": len(config["prompt_presets"]) < before}
 
 
+_SECRET_FIELDS = {"api_key", "apikey", "secret", "password", "access_token", "auth_token"}
+
+
+def _mask_secrets(node: Any) -> Any:
+    """递归把配置里的密钥字段换成占位符。
+
+    导出包是要拿出去传的（换机、给别人看），而 config.json 里存着云端模型的
+    api_key；原来原样打进去，一封 zip 就把 Key 送出去了。
+    """
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if str(k).lower() in _SECRET_FIELDS and isinstance(v, str) and v.strip():
+                out[k] = "***MASKED***"
+            else:
+                out[k] = _mask_secrets(v)
+        return out
+    if isinstance(node, list):
+        return [_mask_secrets(x) for x in node]
+    return node
+
+
 @app.get("/api/export-package")
-def export_package() -> Response:
+def export_package(include_secrets: bool = False) -> Response:
+    """导出整包。默认脱敏：config.json 里的 api_key 会被替换成 ***MASKED***。
+
+    真要做含密钥的完整备份，显式加 ?include_secrets=1，并且自己收好。
+    """
     buf = io.BytesIO()
+    masked = 0
     roots = ["conversations", "rag", "files", "memory"]
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for rel_root in roots:
@@ -1180,15 +1207,34 @@ def export_package() -> Response:
                     zf.write(f, f.relative_to(BASE_DIR).as_posix())
         for extra in ("config.json", "workspaces.json"):
             ep = BASE_DIR / extra
-            if ep.exists():
-                zf.write(ep, extra)
+            if not ep.exists():
+                continue
+            if extra == "config.json" and not include_secrets:
+                try:
+                    data = json.loads(ep.read_text(encoding="utf-8"))
+                    clean = _mask_secrets(data)
+                    masked = sum(
+                        1 for a, b in zip(
+                            json.dumps(data, ensure_ascii=False, sort_keys=True).split('"'),
+                            json.dumps(clean, ensure_ascii=False, sort_keys=True).split('"'),
+                        ) if a != b
+                    )
+                    zf.writestr(extra, json.dumps(clean, ensure_ascii=False, indent=2))
+                    continue
+                except Exception:  # noqa: BLE001
+                    # 解析失败宁可整份不带，也不把原文（可能含密钥）塞出去
+                    zf.writestr(extra + ".SKIPPED.txt",
+                                "config.json 解析失败，已跳过（避免把可能含密钥的原文导出）。")
+                    continue
+            zf.write(ep, extra)
     buf.seek(0)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     filename = f"pighoush-chat-package_{stamp}.zip"
     headers = {
         "Content-Disposition": (
             f"attachment; filename=\"pighoush-chat-package.zip\"; filename*=UTF-8''{quote(filename)}"
-        )
+        ),
+        "X-Secrets-Masked": "1" if (masked and not include_secrets) else "0",
     }
     return Response(content=buf.getvalue(), media_type="application/zip", headers=headers)
 
@@ -1977,6 +2023,10 @@ def unload_model() -> dict[str, Any]:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 
+class _StreamCancelled(Exception):
+    """用户点了「停止」：不是故障，按中断收尾，不落失败标记。"""
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(req: Request) -> StreamingResponse:
     body = await req.json()
@@ -1990,6 +2040,100 @@ async def chat_stream(req: Request) -> StreamingResponse:
     conv = get_conversation(conv_id) if conv_id else None
     if conv is None:
         conv = new_conversation(message[:20] or "新对话", ws_id)
+
+    # ---- 停止生成 ----
+    # 前端点「停止」= abort 掉 SSE 连接。Starlette 的 StreamingResponse 一旦发现断连
+    # 会直接取消整个流任务，sse_gen 里其实轮不到 except 收尾；所以断连由下面这个
+    # 轮询任务负责：置位取消标志、关掉上游生成器（llama-server 随之停止解码）、
+    # 再把已经吐出来的部分按「中断」落盘。
+    cancel_event = threading.Event()
+    finished_event = threading.Event()
+    saved_state = {"done": False}
+
+    # 已下发的原始增量（停止时据此保存半截回答）与本轮产物（跟着助手消息落盘）
+    live: list[str] = []
+    answer_images: list[str] = []
+    answer_media: list[dict[str, str]] = []
+    _upstream: dict[str, Any] = {"it": None}
+
+    def _save_interrupted() -> None:
+        """把手动停止时的半截回答按 interrupted 落盘（幂等，重复调用只存一次）。"""
+        if saved_state["done"]:
+            return
+        saved_state["done"] = True
+        part = clean_think("".join(live)).strip()
+        try:
+            if part:
+                conv["messages"] = history + [
+                    {"role": "user", "content": message, "images": images},
+                    {"role": "assistant", "content": part, "images": list(answer_images),
+                     "media": list(answer_media), "interrupted": True},
+                ]
+            else:
+                # 一个字都没吐出来：只留用户这条，别挂一条空回复
+                conv["messages"] = history + [
+                    {"role": "user", "content": message, "images": images},
+                ]
+            conv["updated_at"] = time.time()
+            if not conv.get("title") or conv["title"] == "新对话":
+                conv["title"] = (message[:20] or "新对话")
+            save_conversation(conv)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _stop_upstream() -> None:
+        """让当前这次生成真的停下来。
+
+        本地模型是进程内 llama.cpp，只关上层生成器等于不取队列，worker 线程照样
+        一路解码到底、还占着推理锁；所以先通知引擎自己放弃剩下的 token，再关生成器
+        （云端模型 / httpx 那条路靠关流让服务端停止）。
+        """
+        try:
+            engine.cancel()
+        except Exception:  # noqa: BLE001
+            pass
+        for _ in range(10):
+            it = _upstream["it"]
+            if it is None:
+                return
+            try:
+                it.close()
+                _upstream["it"] = None
+                return
+            except Exception:  # noqa: BLE001
+                await asyncio.sleep(0.3)
+
+    async def _watch_disconnect() -> None:
+        try:
+            while not finished_event.is_set():
+                if await req.is_disconnected():
+                    cancel_event.set()
+                    await _stop_upstream()
+                    _save_interrupted()
+                    return
+                await asyncio.sleep(0.25)
+        except Exception:  # noqa: BLE001
+            return
+
+    _watch_task = asyncio.create_task(_watch_disconnect())
+
+    def _guarded(iterator):
+        """逐块下发；退出时显式关闭上游生成器（正常结束、取消、异常都一样）。"""
+        _upstream["it"] = iterator
+        try:
+            for item in iterator:
+                if cancel_event.is_set():
+                    raise _StreamCancelled()
+                yield item
+        finally:
+            if _upstream["it"] is iterator:
+                _upstream["it"] = None
+            _close = getattr(iterator, "close", None)
+            if _close is not None:
+                try:
+                    _close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     defaults = config["defaults"]
     settings = {**defaults, **override}
@@ -2071,11 +2215,8 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 memory_context += "\n（另有 %d 条相关记忆因篇幅未带入，必要时可再召出）" % rest
 
     def sse_gen():
-        # 本轮产物图（出图工具返回的 URL）：要跟着 assistant 消息一起落盘，
-        # 否则刷新页面就没了
-        answer_images: list[str] = []
-        # 本轮产物音视频（TTS / 配音 / 渲染工具返回的可播地址），同样要落盘
-        answer_media: list[dict[str, str]] = []
+        # answer_images / answer_media / live 都提到外层了：断连时由 _watch_disconnect
+        # 直接读 live 落盘，写在生成器里那个闭包就被一起取消了，取不到。
         try:
             # 本地离线模式：拦截云端模型调用，不发起任何外网请求
             if _is_local_mode() and (active_cfg.get("provider") or "local").lower() == "openai_compatible":
@@ -2224,9 +2365,10 @@ async def chat_stream(req: Request) -> StreamingResponse:
                         round_cols: list[str] = []
                         msg: dict[str, Any] = {}
                         _df = _TextDeltaFilter()
-                        for _kind, _payload in engine.complete_stream(cur, settings, tool_defs):
+                        for _kind, _payload in _guarded(engine.complete_stream(cur, settings, tool_defs)):
                             if _kind == "delta":
                                 round_cols.append(_payload)
+                                live.append(_payload)
                                 _persist_partial(round_cols)
                                 _out = _df.feed(_payload)
                                 if _out:
@@ -2430,9 +2572,10 @@ async def chat_stream(req: Request) -> StreamingResponse:
                         final_cols: list[str] = []
                         final_msg: dict[str, Any] = {}
                         _df = _TextDeltaFilter()
-                        for _kind, _payload in engine.complete_stream(cur, settings, []):
+                        for _kind, _payload in _guarded(engine.complete_stream(cur, settings, [])):
                             if _kind == "delta":
                                 final_cols.append(_payload)
+                                live.append(_payload)
                                 _persist_partial(final_cols)
                                 _out = _df.feed(_payload)
                                 if _out:
@@ -2449,6 +2592,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
                                 answer = "\n".join(answer_parts)
                             elif tool_fallback:
                                 answer = tool_fallback
+                except _StreamCancelled:
+                    # 用户点了停止：别被下面的宽 except 当成「工具不支持」再回退重跑
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     # 工具调用不被模型支持或出错，回退普通流式对话
                     agent_ok = False
@@ -2457,8 +2603,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 if not agent_ok:
                     collected: list[str] = []
                     _df = _TextDeltaFilter()
-                    for delta in engine.chat_stream(messages, settings):
+                    for delta in _guarded(engine.chat_stream(messages, settings)):
                         collected.append(delta)
+                        live.append(delta)
                         _persist_partial(collected)
                         _out = _df.feed(delta)
                         if _out:
@@ -2475,8 +2622,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 # ---- 普通流式对话 ----
                 collected: list[str] = []
                 _df = _TextDeltaFilter()
-                for delta in engine.chat_stream(messages, settings):
+                for delta in _guarded(engine.chat_stream(messages, settings)):
                     collected.append(delta)
+                    live.append(delta)
                     _persist_partial(collected)
                     _out = _df.feed(delta)
                     if _out:
@@ -2491,8 +2639,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
             if not answer.strip():
                 retry_cols: list[str] = []
                 _df = _TextDeltaFilter()
-                for delta in engine.chat_stream(messages, settings):
+                for delta in _guarded(engine.chat_stream(messages, settings)):
                     retry_cols.append(delta)
+                    live.append(delta)
                     _persist_partial(retry_cols)
                     _out = _df.feed(delta)
                     if _out:
@@ -2528,6 +2677,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 return
 
             # 落盘本轮
+            # 先占住「已保存」：正常答完之后客户端可能立刻断开，断连轮询不该再用
+            # 半截内容把这条完整回答盖掉。
+            saved_state["done"] = True
             now = time.time()
             history.append({"role": "user", "content": message, "images": images})
             history.append({"role": "assistant", "content": answer, "images": answer_images,
@@ -2577,11 +2729,20 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 yield f"data: {json.dumps({'type': 'followups', 'items': followups}, ensure_ascii=False)}\n\n"
             if mem_cand:
                 yield f"data: {json.dumps({'type': 'memory', 'candidate': mem_cand}, ensure_ascii=False)}\n\n"
+        except _StreamCancelled:
+            # 用户点了「停止」：已产出的部分按「中断」存下来，不走失败分支，
+            # 也不写 partial 标记（那是给崩溃兜底用的，这里是用户主动的选择）。
+            # 实际落盘逻辑与断连轮询共用 _save_interrupted（幂等）。
+            _save_interrupted()
+            yield f"data: {json.dumps({'type': 'cancelled', 'text': '已停止生成', 'partial': clean_think(''.join(live)).strip()}, ensure_ascii=False)}\n\n"
         except Exception as exc:  # noqa: BLE001
             # 原来只把 str(exc) 发给前端，服务端日志啥也不留；
             # 像 "cannot release un-acquired lock" 这种只有一句话的错误无法定位出处。
             traceback.print_exc()
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)}, ensure_ascii=False)}\n\n"
+        finally:
+            # 关掉断开轮询：正常结束、报错、被取消都一样
+            finished_event.set()
 
     return StreamingResponse(sse_gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
