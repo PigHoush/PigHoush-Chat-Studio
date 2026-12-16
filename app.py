@@ -55,7 +55,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.13"
+APP_VERSION = "0.6.14"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -1062,7 +1062,11 @@ async def rag_search(req: Request) -> dict[str, Any]:
     wid = body.get("workspace_id") or _default_workspace()["id"]
     query = (body.get("query") or "").strip()
     top_k = int(body.get("top_k") or 5)
-    return {"items": rag_store.search(wid, query, top_k)}
+    try:
+        threshold = float(body.get("score_threshold") or 0.0)
+    except Exception:
+        threshold = 0.0
+    return {"items": rag_store.search(wid, query, top_k, threshold)}
 
 
 # ---------- 离线工具：翻译 / 摘要 / 模板 / 打包迁移 ----------
@@ -2239,6 +2243,36 @@ async def create_conversation(req: Request) -> dict[str, Any]:
     return data
 
 
+@app.post("/api/conversations/{conv_id}/branch")
+async def branch_conversation(conv_id: str, req: Request) -> Any:
+    """从指定消息处分叉：复制 0..index（含）为新会话，两边的后续各走各的。
+
+    原会话一字不动，新会话带 branch_from / branch_index，便于回溯从哪分出来的。
+    """
+    data = get_conversation(conv_id)
+    if not data:
+        return JSONResponse({"error": "会话不存在"}, status_code=404)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    msgs = data.get("messages") or []
+    try:
+        idx = int(body.get("index", len(msgs) - 1))
+    except Exception:
+        idx = len(msgs) - 1
+    if not msgs or idx < 0 or idx >= len(msgs):
+        return JSONResponse({"error": "消息位置越界"}, status_code=400)
+    base = (data.get("title") or "新对话").strip() or "新对话"
+    child = new_conversation(f"{base} · 分支", data.get("workspace_id"))
+    child["messages"] = [dict(m) for m in msgs[: idx + 1]]
+    child["branch_from"] = conv_id
+    child["branch_index"] = idx
+    child["updated_at"] = time.time()
+    save_conversation(child)
+    return child
+
+
 @app.get("/api/conversations")
 def conversations(workspace_id: Optional[str] = None) -> dict[str, Any]:
     return {"items": list_conversations(workspace_id)}
@@ -2786,6 +2820,26 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 max_edge,
             )
             answer = ""
+
+            # ---- 本轮上下文占用（真实送进模型的量）----
+            # 历史被 token 预算裁剪、或快要撞 n_ctx 时，用户以前完全看不见；
+            # 这里在开流前先推一条 usage 事件，前端显示「已用 / 总窗口 + 裁掉多少旧消息」。
+            try:
+                _prompt_tok = 0
+                for _m in messages:
+                    _c = _m.get("content")
+                    if isinstance(_c, str):
+                        _prompt_tok += engine.estimate_tokens(_c)
+                    elif isinstance(_c, list):
+                        for _part in _c:
+                            if isinstance(_part, dict) and _part.get("type") == "text":
+                                _prompt_tok += engine.estimate_tokens(_part.get("text") or "")
+                            elif isinstance(_part, dict):
+                                _prompt_tok += IMAGE_TOKEN_EST
+                    _prompt_tok += 4  # 每条消息的角色封装开销
+                yield f"data: {json.dumps({'type': 'usage', 'prompt_tokens': _prompt_tok, 'n_ctx': n_ctx, 'max_tokens': max_tokens, 'dropped': max(0, len(history_for_model) - len(trimmed)), 'cloud': is_cloud}, ensure_ascii=False)}\n\n"
+            except Exception:
+                pass
 
             # ---- 流式过程中的保底落盘 ----
             # 只在生成完全结束后保存一次的话，长回答中途断网、关页面或进程被杀，

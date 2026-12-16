@@ -361,6 +361,37 @@
   .sys-detail{display:flex;flex-wrap:wrap;gap:6px 16px;font-family:Consolas,monospace;font-size:11px;color:var(--sub)}
   .sys-detail .d-item{white-space:nowrap}
   .sys-detail .d-item b{color:var(--sub);font-weight:600}
+/* 知识库检索测试 */
+.rag-test{margin:6px 0 4px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel2);display:flex;flex-direction:column;gap:6px}
+.rag-test[hidden]{display:none}
+.rag-test input{width:100%;box-sizing:border-box;background:var(--panel);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:12px;padding:6px 8px;outline:none}
+.rag-test input:focus{border-color:var(--accent)}
+.rag-test-bar{display:flex;align-items:center;gap:8px}
+.rag-test-run{background:var(--accent);color:#fff;border:0;border-radius:7px;font-size:12px;padding:5px 10px;cursor:pointer}
+.rag-test-run:disabled{opacity:.5;cursor:default}
+.rag-test-msg{font-size:11px;color:var(--sub);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rag-test-out{display:flex;flex-direction:column;gap:6px;max-height:230px;overflow:auto}
+.rag-test-hit{border-top:1px dashed var(--border);padding-top:5px;font-size:11.5px;color:var(--sub);line-height:1.5}
+.rag-test-hit b{color:var(--accent);font-weight:600}
+.rag-test-score{float:right;font-family:Consolas,monospace;color:var(--text)}
+.rag-test-snip{color:var(--text);margin-top:2px;white-space:pre-wrap;word-break:break-word}
+.rag-test-hit.dim{opacity:.5}
+/* 设置面板：Agent 工具与 MCP */
+.cap-line{font-size:11.5px;color:var(--sub);line-height:1.65}
+.cap-list{display:flex;flex-direction:column;gap:4px;max-height:210px;overflow:auto;margin-top:5px}
+.cap-item{display:flex;gap:8px;align-items:baseline;font-size:11.5px;padding:4px 7px;border:1px solid var(--border);border-radius:7px;background:var(--panel2)}
+.cap-item .cap-name{color:var(--text);font-weight:600;white-space:nowrap;font-family:Consolas,monospace}
+.cap-item .cap-desc{color:var(--sub);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cap-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--err);align-self:center}
+.cap-dot.on{background:#34d399}
+/* 口述按钮就绪状态点 */
+.asr-dot{width:6px;height:6px;border-radius:50%;background:var(--sub);opacity:.45;display:inline-block;margin-left:5px;vertical-align:middle}
+.asr-dot.on{background:#34d399;opacity:1}
+.asr-dot.off{background:var(--err);opacity:1}
+/* 上下文占用（输入区左下） */
+.ctx-usage{font-size:11px;color:var(--sub);font-family:Consolas,monospace;white-space:nowrap;padding:2px 6px;border:1px solid var(--border);border-radius:6px;background:var(--panel2)}
+.ctx-usage.warn{color:#f59e0b;border-color:#f59e0b66}
+.ctx-usage.full{color:var(--err);border-color:var(--err)}
 </style>
 </head>
 <body>
@@ -380,10 +411,19 @@
     <div class="rag-box" id="ragBox">
       <div class="rag-head">
         <span>知识库</span>
-        <label class="rag-attach" title="上传 TXT / DOCX / PDF / MD / CSV / HTML / XLSX / PPTX，可多选批量入库">📄<input type="file" id="ragFile" multiple accept=".txt,.docx,.pdf,.md,.markdown,.csv,.html,.htm,.xlsx,.pptx" hidden></label>
+        <span class="rag-attach" id="ragTestToggle" title="检索测试：输入一句话，直接看会召回哪些片段、分数多少">🔍</span>
+<label class="rag-attach" title="上传 TXT / DOCX / PDF / MD / CSV / HTML / XLSX / PPTX，可多选批量入库">📄<input type="file" id="ragFile" multiple accept=".txt,.docx,.pdf,.md,.markdown,.csv,.html,.htm,.xlsx,.pptx" hidden></label>
         <label class="rag-attach" title="选择整个目录，递归导入其中受支持的文档（保留相对路径）">📁<input type="file" id="ragDir" webkitdirectory directory multiple hidden></label>
         <label class="rag-attach" title="上传 zip 资料包，解压后批量导入其中受支持文档（保留包内相对路径）">🗜<input type="file" id="ragZip" accept=".zip" hidden></label>
         <input type="file" id="ragReindexFile" accept=".txt,.docx,.pdf,.md,.markdown,.csv,.html,.htm,.xlsx,.pptx" hidden>
+      </div>
+      <div class="rag-test" id="ragTestBox" hidden>
+        <input id="ragTestQ" placeholder="输入一句话，看会召回哪些片段…" autocomplete="off">
+        <div class="rag-test-bar">
+          <button type="button" class="rag-test-run" id="ragTestRun">检索</button>
+          <span class="rag-test-msg" id="ragTestMsg"></span>
+        </div>
+        <div class="rag-test-out" id="ragTestOut"></div>
       </div>
       <label class="rag-toggle"><input type="checkbox" id="ragEnabled" checked> 对话启用知识库</label>
       <label class="rag-toggle"><input type="checkbox" id="agentTools" checked> Agent 工具调用</label>
@@ -478,7 +518,8 @@
             <button class="ctl-btn" id="translateBtn" title="离线中英互译（走本地模型）">🌐 翻译</button>
             <button class="ctl-btn" id="summarizeBtn" title="对输入框长文一键摘要 / 要点清单">📝 摘要</button>
             <button class="ctl-btn" id="memBtn" title="记住用户背景、项目设定与偏好，跨会话生效">🧠 记住</button>
-            <button class="ctl-btn" id="asrBtn" title="语音口述：录音转文字填入输入框（本地 Whisper，离线）">🎤 口述</button>
+            <button class="ctl-btn" id="asrBtn" title="语音口述：录音转文字填入输入框（本地 Whisper，离线）">🎤 口述</button><span class="asr-dot" id="asrDot" title="本地 Whisper 状态（灰=未知，绿=就绪，红=模型未就绪）"></span>
+            <span class="ctx-usage" id="ctxUsage" title="本轮实际送进模型的上下文用量；超预算时旧消息会被自动裁掉">上下文 —</span>
           </div>
         </div>
         <div class="composer-right">
@@ -555,6 +596,16 @@
     </div>
     <div class="hint">切片参数保存后对新入库文档生效；召回条数与阈值对后续对话即时生效。</div>
     <button class="tool-btn" id="saveRagCfg" type="button">保存知识库参数</button>
+  </div>
+  <div class="field">
+    <label>Agent 工具与 MCP
+      <button class="manage-btn" id="mcpReloadBtn" type="button" title="重读 config.json 的 mcp 段并重连所有 server，不用重启主服务">重载 MCP</button>
+    </label>
+    <div class="cap-line" id="mcpStatusLine">正在读取 MCP 状态…</div>
+    <div class="cap-list" id="mcpServerList"></div>
+    <div class="cap-line" id="toolCountLine" style="margin-top:6px">正在读取 Agent 工具…</div>
+    <div class="cap-list" id="agentToolList"></div>
+    <div class="hint">MCP server 在本工程 <b>config.json</b> 的 <b>mcp</b> 段配置（命令 / 参数 / headers），改完点上面的「重载 MCP」即可，不必重启。</div>
   </div>
 </div>
 
@@ -692,6 +743,7 @@
     <div class="form-row"><label>备注</label><input id="modelNote" placeholder="适用场景说明"></div>
     <div class="tool-actions">
       <button class="tool-ghost" id="modelCancel" type="button">清空表单</button>
+      <button class="tool-ghost" id="modelReloadBtn" type="button" title="按当前生效档案重新加载模型文件（换成新的 gguf 后用，不必卸载再切）">重载当前模型</button>
       <button class="tool-primary" id="modelSave" type="button">保存档案</button>
     </div>
     <div class="mem-list" id="modelList"></div>
@@ -1732,7 +1784,12 @@ function msgNode(m, idx){
   const bodyHtml=m.role==='assistant'?renderMd(m.content):escapeHtml(m.content);
   const srcHtml=m.sources?sourcesBlock(m.sources,m.sourceQuery||''):'';
   const stopHtml=m.interrupted?'<span class="stop-tag" title="这条回答是被手动停止的，只保存了已生成的部分">已停止</span>':'';
-  el.innerHTML=`<div class="avatar">${av}</div><div class="bubble">${imgs}${media}${bodyHtml}${stopHtml}${srcHtml}</div>`;
+  el.innerHTML=`<div class="avatar">${av}</div><div class="bubble"><div class="bubble-body">${imgs}${media}${bodyHtml}${stopHtml}${srcHtml}</div></div>`;
+  el.appendChild(buildActions(m, idx));
+  return el;
+}
+// 消息底下的按钮组：引用 / 朗读 / 导出 / 重生成 / 编辑重发 / 分叉
+function buildActions(m, idx){
   const actions=document.createElement('div'); actions.className='msg-actions';
   const quote=document.createElement('button');
   quote.className='msg-speak'; quote.title='引用这条继续追问'; quote.textContent='💬';
@@ -1758,8 +1815,26 @@ function msgNode(m, idx){
     ed.onclick=()=>editAndResend(idx);
     actions.appendChild(ed);
   }
-  el.querySelector('.bubble').appendChild(actions);
-  return el;
+  if(idx!==undefined && !state.sending){
+    const br=document.createElement('button');
+    br.className='msg-speak msg-branch';
+    br.title='从这里分叉：把这之前的内容复制成一条新对话，两条线各走各的（原对话不动）';
+    br.textContent='⑂';
+    br.onclick=()=>branchConv(idx);
+    actions.appendChild(br);
+  }
+  return actions;
+}
+// 一轮生成收尾后把底部按钮按最终状态重排（生成中创建的气泡拿不到编辑/分叉）
+function refreshMsgActions(){
+  const nodes=[...$('messages').children].filter(c=>c.id!=='empty');
+  nodes.forEach((node,i)=>{
+    const m=state.messages[i]; if(!m) return;
+    const bar=node.querySelector('.bubble');
+    if(!bar) return;
+    const old=bar.querySelector('.msg-actions'); if(old) old.remove();
+    bar.appendChild(buildActions(m, i));
+  });
 }
 function renderAll(){
   const box=$('messages');
@@ -1795,6 +1870,23 @@ function editAndResend(idx){
   state.messages=state.messages.slice(0,idx);
   renderAll();
   send({text:v, images:[...(m.images||[])], editIndex:idx});
+}
+
+// ---------- 分支对话：从某条消息分叉出一条新线 ----------
+async function branchConv(idx){
+  if(state.sending)return;
+  if(!state.convId){ alert('当前还没有落盘对话，先发一条消息再分叉。'); return; }
+  const m=state.messages[idx];
+  const label=m&&m.role==='user'?'这条提问':'这条回答';
+  if(!confirm('从这里分叉？\n\n会把「'+label+'」及之前的全部内容复制成一条新对话（标题加「· 分支」），\n当前对话保持不变，之后两条线各自独立。')) return;
+  try{
+    const r=await fetch('/api/conversations/'+state.convId+'/branch',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({index:idx})});
+    const d=await r.json();
+    if(!r.ok||d.error){ alert('分叉失败：'+(d.error||r.status)); return; }
+    await loadConversations();
+    await openConv(d.id);
+  }catch(e){ alert('分叉失败：'+String(e)); }
 }
 
 // ---------- 引用 / 追问 ----------
@@ -2169,6 +2261,122 @@ async function saveRagCfg(){
 }
 $('saveRagCfg').onclick=saveRagCfg;
 
+// ---------- 知识库检索测试：直接看一句话命中哪些片段、分数多少 ----------
+$('ragTestToggle').onclick=()=>{
+  const box=$('ragTestBox');
+  box.hidden=!box.hidden;
+  if(!box.hidden){ $('ragTestQ').focus(); if(!$('ragTestOut').innerHTML) $('ragTestMsg').textContent='回车或点检索'; }
+};
+$('ragTestQ').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); runRagTest(); } });
+$('ragTestRun').onclick=()=>runRagTest();
+async function runRagTest(){
+  const q=$('ragTestQ').value.trim();
+  const out=$('ragTestOut'), msg=$('ragTestMsg'), btn=$('ragTestRun');
+  if(!q){ msg.textContent='先输入一句话'; return; }
+  btn.disabled=true; msg.textContent='检索中…'; out.innerHTML='';
+  try{
+    const topK=parseInt($('ragTopK').value,10)||5;
+    const thr=parseFloat($('ragThreshold').value)||0;
+    const r=await fetch('/api/rag/search',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({workspace_id:state.workspaceId, query:q, top_k:topK, score_threshold:0})});
+    const d=await r.json();
+    const items=d.items||[];
+    if(!items.length){
+      msg.textContent='命中 0 条';
+      out.innerHTML='<div class="rag-test-hit">没有命中任何片段：确认这个工作区的知识库已入库、切片长度是否合适。</div>';
+      return;
+    }
+    const kept=items.filter(it=>(it.score||0)>=thr);
+    msg.textContent='命中 '+items.length+' 条'+(thr>0?('，过阈值 '+kept.length+' 条（阈值 '+thr+'）'):'（未设阈值）');
+    out.innerHTML=items.map((it,i)=>{
+      const s=Number(it.score||0);
+      const dim=thr>0&&s<thr;
+      return '<div class="rag-test-hit'+(dim?' dim':'')+'">'
+        +'<span class="rag-test-score">'+s.toFixed(3)+(dim?' 已过滤':'')+'</span>'
+        +'<b>#'+(i+1)+' '+escapeHtml(it.doc_name||'未命名')+'</b> · 第 '+(Number(it.chunk_index||0)+1)+' 片'
+        +'<div class="rag-test-snip">'+escapeHtml(String(it.text||'').slice(0,400))+'</div></div>';
+    }).join('');
+  }catch(e){ msg.textContent='检索失败：'+String(e); }
+  finally{ btn.disabled=false; }
+}
+
+// ---------- 能力面板：Agent 工具清单 / MCP 状态与重载 ----------
+function capRow(name, desc, on){
+  return '<div class="cap-item"><span class="cap-dot'+(on?' on':'')+'"></span>'
+    +'<span class="cap-name">'+escapeHtml(name||'')+'</span>'
+    +'<span class="cap-desc" title="'+escapeHtml(desc||'')+'">'+escapeHtml(desc||'')+'</span></div>';
+}
+async function loadAgentToolsPanel(){
+  const line=$('toolCountLine'), box=$('agentToolList');
+  if(!line||!box) return;
+  try{
+    const r=await fetch('/api/agent/tools'); const d=await r.json();
+    const items=d.items||[];
+    const mcpN=items.filter(t=>String(t.name||'').includes('__')).length;
+    line.textContent='Agent 工具共 '+items.length+' 个'+(mcpN?('（其中 MCP 提供 '+mcpN+' 个）'):'（当前无 MCP 工具）');
+    box.innerHTML=items.map(t=>capRow(t.name, t.description, true)).join('');
+  }catch(e){ line.textContent='Agent 工具读取失败：'+String(e); box.innerHTML=''; }
+}
+async function loadMcpPanel(){
+  const line=$('mcpStatusLine'), box=$('mcpServerList');
+  if(!line||!box) return;
+  try{
+    const r=await fetch('/api/mcp/status'); const d=await r.json();
+    if(!d.enabled){
+      line.textContent='MCP 未启用：config.json 里没有可用的 mcp 段，或未配置 server。';
+      box.innerHTML='';
+      return;
+    }
+    const servers=d.servers||[];
+    const readyN=servers.filter(s=>s.ready!==false).length;
+    line.textContent='MCP '+(d.started?'已启动':'未启动')+' · server '+servers.length+' 个（就绪 '+readyN+'）· 工具 '+(d.tool_total||0)+' 个'
+      + (d.loading?'（刷新中…）':'') + (d.last_error?(' · 上次错误：'+d.last_error):'');
+    box.innerHTML=servers.length
+      ? servers.map(s=>capRow(s.name||s.id||'server',
+          (s.ready===false?('连接失败：'+(s.error||'见服务端日志')):((s.tool_count||0)+' 个工具'+(s.transport?(' · '+s.transport):'')+(s.tools?(' · '+String(s.tools).split(/\s+/).slice(0,3).join(' / ')):''))),
+          s.ready!==false)).join('')
+      : '<div class="cap-line">没有 server。在 config.json 的 mcp 段按 <b>{"servers":[{"name":"…","command":"…","args":[]}]}</b> 添加后点「重载 MCP」。</div>';
+  }catch(e){ line.textContent='MCP 状态读取失败：'+String(e); }
+}
+$('mcpReloadBtn').onclick=async()=>{
+  const btn=$('mcpReloadBtn'); btn.disabled=true;
+  const old=btn.textContent; btn.textContent='重载中…';
+  try{
+    const r=await fetch('/api/mcp/reload',{method:'POST'}); const d=await r.json();
+    if(d.ok===false) alert('重载失败：'+(d.error||'见服务端日志'));
+    await loadMcpPanel(); await loadAgentToolsPanel();
+    btn.textContent='已重载 ✓';
+  }catch(e){ alert('重载失败：'+String(e)); }
+  finally{ setTimeout(()=>{btn.textContent=old; btn.disabled=false;},1200); }
+};
+function refreshCapabilities(){ loadMcpPanel(); loadAgentToolsPanel(); }
+
+// ---------- 模型原地重载（换了 gguf 文件后不用卸载再切） ----------
+$('modelReloadBtn').onclick=async()=>{
+  const btn=$('modelReloadBtn'); btn.disabled=true;
+  const old=btn.textContent; btn.textContent='重载中…';
+  try{
+    const r=await fetch('/api/model/reload',{method:'POST'}); const d=await r.json();
+    if(d.ok===false) alert('重载失败：'+(d.error||'未知错误'));
+    else { btn.textContent='已重载 ✓'; }
+    await refreshHealth();
+  }catch(e){ alert('重载失败：'+String(e)); }
+  finally{ setTimeout(()=>{btn.textContent=old; btn.disabled=false;},1500); }
+};
+
+// ---------- 口述引擎状态点（录音前先知道 Whisper 是否就绪） ----------
+async function checkAsrStatus(){
+  const dot=$('asrDot'); if(!dot) return;
+  try{
+    const r=await fetch('/api/asr/status'); const d=await r.json();
+    const exists=!!d.model_exists;
+    dot.className='asr-dot'+(exists?' on':' off');
+    dot.title = exists
+      ? ('本地 Whisper 模型已就位'+(d.ready?'（已加载）':'（首次口述时加载）')+(d.model_path?('：'+d.model_path):''))
+      : ('本地 Whisper 模型未找到'+(d.msg?('：'+d.msg):'（检查 config.json 的 asr.model_path）'));
+  }catch(e){ dot.className='asr-dot'; dot.title='Whisper 状态未知'; }
+}
+
 // ---------- 参数档位 ----------
 const PARAM_PRESETS = {
   balanced: { temperature:0.7,  top_p:0.9,  top_k:20, repeat_penalty:1.0,  max_tokens:4096, max_rounds:100 },
@@ -2216,7 +2424,12 @@ function readSettings(){
 }
 function closeSettings(){ $('settingsPanel').classList.add('hidden'); }
 $('newBtn').onclick=newConv;
-$('settingsBtn').onclick=()=>$('settingsPanel').classList.toggle('hidden');
+$('settingsBtn').onclick=()=>{
+  const panel=$('settingsPanel');
+  const willOpen=panel.classList.contains('hidden');
+  panel.classList.toggle('hidden');
+  if(willOpen) refreshCapabilities();
+};
 $('settingsClose').onclick=closeSettings;
 document.addEventListener('mousedown',e=>{
   const panel=$('settingsPanel'), btn=$('settingsBtn');
@@ -2224,6 +2437,28 @@ document.addEventListener('mousedown',e=>{
   if(panel.contains(e.target)||btn.contains(e.target))return;
   closeSettings();
 });
+
+// ---------- 上下文占用显示（本轮真实送进模型的量） ----------
+function fmtTok(n){
+  n=Number(n)||0;
+  if(n>=10000) return (n/1000).toFixed(0)+'k';
+  if(n>=1000) return (n/1000).toFixed(1)+'k';
+  return String(n);
+}
+function paintCtxUsage(u){
+  const el=$('ctxUsage'); if(!el) return;
+  const used=Number(u.prompt_tokens)||0, ctx=Number(u.n_ctx)||0, keep=Number(u.max_tokens)||0;
+  const pct=ctx?used/ctx:0, cut=Number(u.dropped)||0;
+  el.textContent='上下文 '+fmtTok(used)+' / '+fmtTok(ctx)
+    +(cut?('（已裁 '+cut+' 条旧消息）'):'')
+    +(keep?(' · 预留输出 '+fmtTok(keep)):'');
+  el.classList.toggle('warn', pct>=0.7 && pct<0.9);
+  el.classList.toggle('full', pct>=0.9);
+  el.title='本轮送进模型的上下文约 '+used+' tokens，模型窗口 '+ctx
+    +(cut?('；为放进预算，已从最旧处裁掉 '+cut+' 条消息（存档与界面仍保留原文）'):'')
+    +(keep?('；本次回答预留 '+keep+' tokens'):'')
+    +(u.cloud?'（云端模型按字符估算，非精确分词）':'');
+}
 
 // ---------- 发送 ----------
 async function send(opts){
@@ -2245,7 +2480,7 @@ async function send(opts){
 
   const aiMsg={role:'assistant',content:'',images:[],media:[],mem:[]};
   const aiNode=msgNode(aiMsg); $('messages').appendChild(aiNode);
-  const bubble=aiNode.querySelector('.bubble');
+  const bubble=aiNode.querySelector('.bubble-body');
   let toolTip='';
   let waitTimer=null;
   let answer='';
@@ -2297,6 +2532,7 @@ async function send(opts){
             toolTip='<div class="tool-tip">⏭ 已取消写入：'+escapeHtml(path)+'</div>';
           }
         }
+        else if(json.type==='usage'){ paintCtxUsage(json); }
         else if(json.type==='done'){stopWait(); answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg); repaint();}
         else if(json.type==='followups'){ renderFollowups(aiNode, json.items||[]); }
         else if(json.type==='cancelled'){stopWait(); answer=json.partial||answer; aiMsg.content=answer; aiMsg.interrupted=true; if(!state.messages.includes(aiMsg)) state.messages.push(aiMsg); repaint();}
@@ -2316,16 +2552,8 @@ async function send(opts){
   }
   state.sending=false; state.ctl=null;
   $('sendBtn').disabled=false; $('sendBtn').textContent='发送'; $('sendBtn').classList.remove('stop');
-  // 收尾后给刚答完的这条补上「重新生成」（只补按钮，不重绘，免把追问条和工具提示冲掉）
-  if(state.messages[state.messages.length-1]===aiMsg){
-    const acts=aiNode.querySelector('.msg-actions');
-    if(acts && !acts.querySelector('.msg-regen')){
-      const rg=document.createElement('button');
-      rg.className='msg-speak msg-regen'; rg.title='重新生成这一条（丢弃当前回答，按同一提问再答一次）'; rg.textContent='🔄';
-      rg.onclick=()=>regenerate();
-      acts.appendChild(rg);
-    }
-  }
+  // 收尾后按最终状态统一重排各条消息的按钮（只动按钮行，不重绘气泡，免把追问条和工具提示冲掉）
+  refreshMsgActions();
   loadConversations();
 }
 function stopStream(){
@@ -2687,6 +2915,7 @@ async function refreshHealth(){
 
 // ---------- 初始化 ----------
 loadSettings(); loadWorkspaces().then(()=>{loadConversations(); loadDocs(); loadFiles(); loadSkills();}); refreshHealth();
+checkAsrStatus();
 setInterval(refreshHealth,3000);
 </script>
 </body>
