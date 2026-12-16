@@ -54,7 +54,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.9"
+APP_VERSION = "0.6.10"
 
 engine = Engine()
 _lock = threading.Lock()
@@ -124,6 +124,9 @@ def save_config(cfg: dict[str, Any]) -> None:
 
 
 config = load_config()
+# 停用名单跟着 config.json 的 skills.disabled 走：被停用的技能不进清单、不预加载、不许 load
+_skill_cfg0 = config.get("skills")
+skills_store.set_disabled(_skill_cfg0.get("disabled") if isinstance(_skill_cfg0, dict) else None)
 
 
 # ---------- 模型档案 ----------
@@ -1825,8 +1828,9 @@ def _local_tool_guidance(defs: list[dict[str, Any]]) -> str:
         "   示例：<tool_call>{\"name\": \"web_search\", \"arguments\": {\"query\": \"佛山今天天气\"}}</tool_call>",
         "3. 工具结果返回后，再依据结果用中文回答用户；不要编造工具结果。",
     ]
-    # 真装了技能才补这条硬规则：一个技能都没有时写了也是让模型白调一轮 load_skill
-    if any(d.get("name") == "load_skill" for d in defs) and skills_store.scan():
+    # 真装了技能才补这条硬规则：一个技能都没有（或全被停用）时写了也是让模型白调一轮 load_skill
+    if any(d.get("name") == "load_skill" for d in defs) and \
+            any(not skills_store.is_disabled(x["name"]) for x in skills_store.scan()):
         lines.append(
             "4. 上面有「你可以调用技能」清单时：用户的要求只要与某个技能的描述相符，"
             "必须先调用 load_skill 读出该技能全文，再严格按里面的步骤、模板与输出结构作答；"
@@ -1858,8 +1862,107 @@ def skills_list(reload: int = 0) -> dict[str, Any]:
             "auto_load": bool(cfg.get("auto_load", True)),
             "index_limit": int(cfg.get("index_limit", 2000)),
             "auto_load_limit": int(cfg.get("auto_load_limit", 4000)),
+            "disabled": skills_store.disabled_names(),
         },
     }
+
+
+def _recycle_path(path: Path) -> None:
+    """把文件/目录送进回收站（FOF_ALLOWUNDO），不做不可恢复的硬删除。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_uint16),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 3
+    FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 0x0004, 0x0010, 0x0040, 0x0400
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = str(path) + "\0"          # 末尾的 \0 由 ctypes 补，这里凑成双 \0 结尾
+    op.fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI
+    code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if code != 0 or op.fAnyOperationsAborted:
+        raise OSError(f"送回收站失败（code {code}）")
+
+
+@app.post("/api/skills/toggle")
+def skills_toggle(payload: dict[str, Any]) -> dict[str, Any]:
+    """启用 / 停用某个技能：只改 config.json 的 skills.disabled，不碰技能文件。"""
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        return {"ok": False, "message": "缺少技能名"}
+    enabled = bool(payload.get("enabled", True))
+    try:
+        fresh = load_config()
+    except Exception:
+        fresh = json.loads(json.dumps(config, ensure_ascii=False))
+    sec = fresh.get("skills")
+    if not isinstance(sec, dict):
+        sec = {}
+        fresh["skills"] = sec
+    cur = sec.get("disabled")
+    names = [str(x) for x in cur] if isinstance(cur, list) else []
+    if enabled:
+        names = [n for n in names if n.strip().lower() != name.lower()]
+    elif name.lower() not in {n.strip().lower() for n in names}:
+        names.append(name)
+    sec["enabled"] = sec.get("enabled", True)
+    sec["disabled"] = names
+    try:
+        save_config(fresh)
+    except Exception as exc:
+        return {"ok": False, "message": f"配置写入失败：{exc}"}
+    config["skills"] = sec
+    skills_store.set_disabled(names)
+    return {"ok": True, "name": name, "enabled": enabled, "disabled": skills_store.disabled_names()}
+
+
+@app.post("/api/skills/delete")
+def skills_delete(payload: dict[str, Any]) -> dict[str, Any]:
+    """删除某个技能：目录型删整个技能目录，单文件型删那个 md；一律送回收站。"""
+    name = str(payload.get("name") or "").strip()
+    item = next((x for x in skills_store.summary() if x["name"] == name), None)
+    if not item:
+        return {"ok": False, "message": f"没有名为「{name}」的技能"}
+    root = skills_store.skills_dir().resolve()
+    try:
+        src = (root / item["rel"]).resolve()
+        target = src if item.get("single_file") else src.parent
+    except OSError as exc:
+        return {"ok": False, "message": f"路径解析失败：{exc}"}
+    if target == root or not target.is_relative_to(root):
+        return {"ok": False, "message": "目标不在 skills 目录内，已拒绝"}
+    if not target.exists():
+        return {"ok": False, "message": "技能文件已不存在，可点 ⟳ 重扫"}
+    try:
+        _recycle_path(target)
+    except Exception as exc:
+        return {"ok": False, "message": f"删除失败：{exc}"}
+    # 删掉的技能从停用名单里一并清掉，免得 config 里攒一堆无效名字
+    if skills_store.is_disabled(name):
+        kept = [n for n in skills_store.disabled_names() if n.lower() != name.lower()]
+        try:
+            fresh = load_config()
+            sec = fresh.get("skills")
+            if isinstance(sec, dict):
+                sec["disabled"] = kept
+                save_config(fresh)
+                config["skills"] = sec
+        except Exception:
+            pass
+        skills_store.set_disabled(kept)
+    skills_store.reload()
+    return {"ok": True, "name": name, "path": str(target), "message": "已移到回收站"}
 
 
 @app.get("/api/skills/detail")

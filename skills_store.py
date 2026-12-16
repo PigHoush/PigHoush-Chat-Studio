@@ -149,14 +149,51 @@ def _fallback_meta(body: str, default_name: str) -> tuple[str, str]:
     return name[:60], desc[:300]
 
 
+# ---------- 启用/停用（开关状态由 config.json 的 skills.disabled 决定） ----------
+_disabled: set[str] = set()
+
+
+def set_disabled(names: Any) -> None:
+    """设置停用名单。按技能显示名（不区分大小写）匹配。"""
+    global _disabled
+    if isinstance(names, str):
+        names = [names]
+    _disabled = {str(n).strip().lower() for n in (names or []) if str(n).strip()}
+
+
+def disabled_names() -> list[str]:
+    return sorted(_disabled)
+
+
+def is_disabled(name: str) -> bool:
+    return (name or "").strip().lower() in _disabled
+
+
 # ---------- 扫描 ----------
-def _sig_of(files: list[Path]) -> tuple:
-    sig = []
-    for p in files:
+def _sig_of(root: Path) -> tuple:
+    """目录签名：`skills/` 下所有文本文件的 (相对路径, 修改时间, 体积)。
+
+    只看技能文件本身是不够的——改附件不改 `SKILL.md`，侧栏里的附件数、体积、
+    时间就一直停在旧值。这里把文本文件都算进签名，任何一处改动都会让缓存失效。
+    """
+    sig: list[tuple] = []
+    try:
+        entries = list(root.rglob("*"))
+    except OSError:
+        return tuple(sig)
+    for p in entries:
         try:
-            sig.append((str(p), p.stat().st_mtime_ns, p.stat().st_size))
-        except OSError:
-            sig.append((str(p), 0, 0))
+            if not p.is_file() or p.suffix.lower() not in _TEXT_EXTS:
+                continue
+            if any(part in _SKIP_DIRS or part.startswith(".") for part in p.relative_to(root).parts[:-1]):
+                continue
+            st = p.stat()
+            sig.append((p.relative_to(root).as_posix(), st.st_mtime_ns, st.st_size))
+        except (OSError, ValueError):
+            continue
+        if len(sig) >= 2000:                # 防止异常目录把扫描拖死
+            break
+    sig.sort()
     return tuple(sig)
 
 
@@ -241,7 +278,7 @@ def scan(force: bool = False) -> list[dict[str, Any]]:
     """扫描 skills/ 返回技能清单（按 mtime 签名缓存，目录变动自动失效）。"""
     root = skills_dir()
     files = _find_skill_files(root)
-    sig = _sig_of(files)
+    sig = _sig_of(root)
     if not force and _cache["sig"] == sig:
         return list(_cache["items"])
     items: list[dict[str, Any]] = []
@@ -274,7 +311,7 @@ def reload() -> list[dict[str, Any]]:
 
 # ---------- 给系统提示的清单 ----------
 def index_text(limit: int = _INDEX_LIMIT) -> str:
-    items = scan()
+    items = [it for it in scan() if not is_disabled(it["name"])]
     if not items:
         return ""
     head = ("你可以调用技能（Skills）：技能是事先写好的作业流程、模板与输出规范。"
@@ -322,8 +359,12 @@ def load(name: str, rel_file: str = "") -> dict[str, Any]:
     """读技能正文，或读它目录下的某个附件。"""
     item = _find(name)
     if not item:
-        names = "、".join(x["name"] for x in scan()[:10]) or "（当前没有任何技能）"
+        names = "、".join(x["name"] for x in scan() if not is_disabled(x["name"]))[:10] or "（当前没有任何技能）"
         return {"answer": f"没有名为「{name}」的技能。可用技能：{names}", "found": False}
+    if is_disabled(item["name"]):
+        return {"answer": f"技能「{item['name']}」已被停用（config.json 的 skills.disabled），"
+                          f"本次不加载。如确需使用，请先在侧栏把它重新启用。",
+                "found": False, "name": item["name"], "disabled": True}
 
     rel = (rel_file or "").strip().replace("\\", "/").lstrip("/")
     if not rel:
@@ -401,6 +442,8 @@ def match(text: str, top_k: int = 1, min_score: float = 0.1, min_overlap: int = 
         return []
     out: list[dict[str, Any]] = []
     for it in scan():
+        if is_disabled(it["name"]):
+            continue
         d = _bigrams(it["name"] + " " + (it["description"] or ""))
         if not d:
             continue
@@ -458,6 +501,15 @@ def summary() -> list[dict[str, Any]]:
             size, mtime = st.st_size, st.st_mtime
         except OSError:
             size, mtime = 0, 0
+        # 侧栏的「体积 / 时间」算整个技能（正文 + 文本附件），
+        # 只算 SKILL.md 的话，改附件时这两个数字看着像冻住的。
+        for a in it["attachments"]:
+            try:
+                ast = (Path(it["dir"]) / a["path"]).stat()
+            except OSError:
+                continue
+            size += ast.st_size
+            mtime = max(mtime, ast.st_mtime)
         out.append({
             "name": it["name"],
             "description": it["description"],
@@ -467,5 +519,6 @@ def summary() -> list[dict[str, Any]]:
             "attachment_list": [a["path"] for a in it["attachments"]],
             "size": size,
             "mtime": mtime,
+            "disabled": is_disabled(it["name"]),
         })
     return out
