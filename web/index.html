@@ -284,7 +284,7 @@
   .rag-sum:hover{color:var(--text)}
   .tool-modal{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:40;display:flex;align-items:center;justify-content:center}
   .tool-modal.hidden{display:none}
-#localBox.hidden,#cloudBox.hidden{display:none}
+#localBox.hidden,#cloudBox.hidden,#cloudPresetRow.hidden{display:none}
   .tool-panel{width:min(560px,92vw);background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:12px;max-height:86vh}
   .tool-panel-head{display:flex;align-items:center;justify-content:space-between}
   .tool-panel-head h3{font-size:14px;margin:0}
@@ -341,7 +341,7 @@
 .prov-opt{flex:1;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel2);color:var(--sub);font-size:12px;font-family:inherit;cursor:pointer;transition:background .15s,color .15s,border-color .15s}
 .prov-opt:hover{border-color:var(--accent)}
 .prov-opt.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.probe-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.probe-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:6px 0 2px}
 .probe-msg{font-size:12px;color:var(--sub);line-height:1.4;flex:1;min-width:120px}
 .probe-msg.ok{color:var(--ok)}
 .probe-msg.bad{color:var(--err)}
@@ -722,6 +722,7 @@
     <div class="form-row"><label>接入方式</label>
       <div class="prov-seg" id="modelProvider">
         <button type="button" class="prov-opt on" data-p="local">本地 GGUF</button>
+        <button type="button" class="prov-opt" data-p="local_http">本地 API</button>
         <button type="button" class="prov-opt" data-p="openai_compatible">在线 API</button>
       </div>
     </div>
@@ -732,7 +733,7 @@
       <label class="form-check"><input type="checkbox" id="modelVision"> 多模态（可看图）</label>
     </div>
     <div id="cloudBox" class="hidden">
-      <div class="form-row"><label>快捷预设</label>
+      <div class="form-row" id="cloudPresetRow"><label>快捷预设</label>
         <select id="cloudPreset">
           <option value="">自定义 / 不套预设</option>
           <option value="https://api.deepseek.com/v1|deepseek-chat">DeepSeek（deepseek-chat）</option>
@@ -747,12 +748,12 @@
       </div>
       <div class="form-row"><label>接口地址</label><input id="cloudBase" placeholder="https://api.deepseek.com/v1（可只填域名，会自动补 /v1）"></div>
       <div class="form-row"><label>API Key</label><input id="cloudKey" type="password" autocomplete="off" placeholder="sk-…（编辑时留空＝不改动已存密钥）"></div>
-      <div class="form-row"><label>在线模型</label><input id="cloudModelName" list="cloudModelList" placeholder="deepseek-chat"><datalist id="cloudModelList"></datalist></div>
+      <div class="form-row"><label id="cloudModelLabel">在线模型</label><input id="cloudModelName" list="cloudModelList" placeholder="deepseek-chat"><datalist id="cloudModelList"></datalist></div>
       <div class="probe-row">
         <button class="tool-ghost" id="cloudProbe" type="button">测试连接</button>
         <span class="probe-msg" id="cloudProbeMsg"></span>
       </div>
-      <label class="form-check"><input type="checkbox" id="cloudVision"> 该在线模型支持看图（多模态）</label>
+      <label class="form-check"><input type="checkbox" id="cloudVision"> <span id="cloudVisionLabel">该在线模型支持看图（多模态）</span></label>
       <label class="form-check"><input type="checkbox" id="cloudClearKey"> 清除已保存的密钥（改用免密接口时勾选）</label>
     </div>
     <div class="form-row"><label>标签</label><input id="modelTags" placeholder="写作, 台词, 看图（逗号分隔）"></div>
@@ -2042,7 +2043,7 @@ function fillModelSelect(active){
   state.models.forEach(m=>{
     const o=document.createElement('option');
     o.value=m.id;
-    const tag=m.provider==='openai_compatible'?' · 云端':(m.vision?' · 看图':' · 纯文字');
+    const tag=m.provider==='openai_compatible'?' · 云端':(m.provider==='local_http'?' · 本地 API':(m.vision?' · 看图':' · 纯文字'));
     const fit=(m.fit||[]).join('/');
     o.textContent=m.name+tag+(fit?('（'+fit+'）'):'');
     o.title=(m.note||'')+(fit?('｜适用：'+fit):'');
@@ -2168,11 +2169,28 @@ $('presetSave').onclick=savePreset;
 // ---------- 模型档案自助管理 ----------
 let editingModelId=null;
 let editingProvider='local';
-const PROV_DEFAULT_CTX={local:8192,openai_compatible:32768};
+const PROV_DEFAULT_CTX={local:8192,local_http:32768,openai_compatible:32768};
+const isHttpProv=p=>p==='local_http'||p==='openai_compatible';
+const PROV_LABEL={local:'本地 GGUF',local_http:'本地 API',openai_compatible:'在线 API'};
 function paintProvider(){
-  const cloud=editingProvider==='openai_compatible';
+  const cloud=isHttpProv(editingProvider);
+  const isLocalApi=editingProvider==='local_http';
   $('localBox').classList.toggle('hidden',cloud);
   $('cloudBox').classList.toggle('hidden',!cloud);
+  if($('cloudPresetRow')) $('cloudPresetRow').classList.toggle('hidden',isLocalApi);
+  $('cloudBase').placeholder=isLocalApi
+    ?'http://127.0.0.1:8080/v1（llama-server / LM Studio / Strata / Ollama）'
+    :'https://api.deepseek.com/v1（可只填域名，会自动补 /v1）';
+  $('cloudModelName').placeholder=isLocalApi?'本地服务里列出的模型标识':'deepseek-chat';
+  $('cloudKey').placeholder=isLocalApi
+    ?'本地后端一般免密，留空即可（编辑时留空＝不改动已存密钥）'
+    :'sk-…（编辑时留空＝不改动已存密钥）';
+  if($('cloudVisionLabel')) $('cloudVisionLabel').textContent=isLocalApi
+    ?'该本地模型支持看图（多模态）':'该在线模型支持看图（多模态）';
+  if($('cloudModelLabel')) $('cloudModelLabel').textContent=isLocalApi?'模型名':'在线模型';
+  if($('modelCtxHint')) $('modelCtxHint').textContent=isLocalApi
+    ?'本地 API 按后端的 -c / 上下文设置填'
+    :(cloud?'云端填模型上限（常见 32768 / 131072）':'本地 GGUF 按实际 n_ctx 填');
   document.querySelectorAll('#modelProvider .prov-opt').forEach(b=>b.classList.toggle('on',b.dataset.p===editingProvider));
 }
 function modelFormReset(){
@@ -2194,13 +2212,13 @@ function renderModelList(){
   state.models.forEach(m=>{
     const item=document.createElement('div'); item.className='mem-item';
     const txt=document.createElement('div'); txt.className='mem-text';
-    const isCloud=m.provider==='openai_compatible';
-    const kind=isCloud?('云端 · '+(m.cloud_model||m.model||'未填模型')):(m.vision?'看图':'纯文字');
+    const isCloud=isHttpProv(m.provider);
+    const kind=isCloud?((m.provider==='local_http'?'本地 API':'云端')+' · '+(m.cloud_model||m.model||'未填模型')):(m.vision?'看图':'纯文字');
     txt.textContent=m.name+'（'+kind+'）';
     const edit=document.createElement('span'); edit.className='list-edit'; edit.textContent='编辑';
     edit.onclick=()=>{
       editingModelId=m.id;
-      editingProvider=isCloud?'openai_compatible':'local';
+      editingProvider=isCloud?(m.provider==='local_http'?'local_http':'openai_compatible'):'local';
       $('modelName').value=m.name; $('modelFamily').value=m.family||'';
       $('modelTags').value=(m.tags||[]).join(', ');
       $('modelCtx').value=m.n_ctx||PROV_DEFAULT_CTX[editingProvider];
@@ -2230,7 +2248,8 @@ function renderModelList(){
 }
 $('modelProvider').onclick=(e)=>{
   const b=e.target.closest('.prov-opt'); if(!b) return;
-  const p=b.dataset.p=== 'openai_compatible' ? 'openai_compatible':'local';
+  const p=b.dataset.p;
+  if(!Object.prototype.hasOwnProperty.call(PROV_DEFAULT_CTX,p)) return;
   if(p===editingProvider) return;
   const cur=$('modelCtx').value.trim();
   if(!cur || cur===String(PROV_DEFAULT_CTX[editingProvider])) $('modelCtx').value=PROV_DEFAULT_CTX[p];
@@ -2268,14 +2287,15 @@ async function saveModel(){
   const defCtx=PROV_DEFAULT_CTX[provider];
   const payload={name,provider,family:$('modelFamily').value.trim(),tags:$('modelTags').value,
     n_ctx:parseInt($('modelCtx').value,10)||defCtx,note:$('modelNote').value.trim()};
-  if(provider==='openai_compatible'){
+  if(isHttpProv(provider)){
     payload.base_url=$('cloudBase').value.trim();
     payload.cloud_model=$('cloudModelName').value.trim();
     payload.vision=$('cloudVision')?$('cloudVision').checked:false;
     const k=$('cloudKey').value.trim(); if(k) payload.api_key=k;
     if($('cloudClearKey')&&$('cloudClearKey').checked) payload.clear_key=true;
-    if(!payload.base_url){ alert('接口地址不能为空，例如 https://api.deepseek.com/v1'); return; }
-    if(!payload.cloud_model){ alert('在线模型名不能为空：可点「测试连接」后从候选里选'); return; }
+    const localApi=provider==='local_http';
+    if(!payload.base_url){ alert(localApi?'接口地址不能为空，例如 http://127.0.0.1:8080/v1':'接口地址不能为空，例如 https://api.deepseek.com/v1'); return; }
+    if(!payload.cloud_model){ alert(localApi?'模型名不能为空：填本地服务里列出的模型标识（可点「测试连接」拉取候选）':'在线模型名不能为空：可点「测试连接」后从候选里选'); return; }
   }else{
     payload.model=$('modelFile').value.trim();
     payload.mmproj=$('modelMmproj').value.trim()||'无';

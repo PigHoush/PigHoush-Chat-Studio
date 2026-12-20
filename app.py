@@ -6,6 +6,7 @@
 import asyncio
 import base64
 import io
+import ipaddress
 import json
 import os
 import re
@@ -19,7 +20,7 @@ import webbrowser
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import psutil
 import httpx
@@ -55,7 +56,16 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.16"
+APP_VERSION = "0.6.17"
+
+# 接入方式三选一：
+#   local            —— 进程内 llama.cpp 直接吃 GGUF
+#   local_http       —— 本机/局域网的 OpenAI 兼容服务（llama-server / LM Studio / Strata / Ollama）
+#   openai_compatible—— 云端 API
+LOCAL_PROVIDER = "local"
+LOCAL_HTTP_PROVIDER = "local_http"
+CLOUD_PROVIDER = "openai_compatible"
+_HTTP_PROVIDERS = (CLOUD_PROVIDER, LOCAL_HTTP_PROVIDER)
 
 engine = Engine()
 _lock = threading.Lock()
@@ -183,7 +193,7 @@ def _public_profile(m: dict[str, Any]) -> dict[str, Any]:
         "note": m.get("note", ""),
         "provider": provider,
         "cloud_model": m.get("cloud_model", ""),
-        "base_url": (m.get("base_url") or "") if provider == "openai_compatible" else "",
+        "base_url": (m.get("base_url") or "") if provider in _HTTP_PROVIDERS else "",
         "has_key": bool(key),
         "key_hint": ("…" + key[-4:]) if len(key) >= 8 else ("已设置" if key else ""),
         "model": m.get("model", ""),
@@ -458,6 +468,15 @@ async def switch_model(req: Request) -> dict[str, Any]:
         return JSONResponse({"ok": False, "error": "模型档案不存在"}, status_code=404)
     if _is_local_mode() and (target.get("provider") or "local").lower() == "openai_compatible":
         return JSONResponse({"ok": False, "error": "本地离线模式下不可切换到云端模型"}, status_code=400)
+    if (
+        _is_local_mode()
+        and (target.get("provider") or "local").lower() == LOCAL_HTTP_PROVIDER
+        and not _is_lan_base(target.get("base_url") or "")
+    ):
+        return JSONResponse(
+            {"ok": False, "error": "本地离线模式下，本地 API 只允许本机/局域网地址（如 http://127.0.0.1:8080/v1）"},
+            status_code=400,
+        )
     try:
         engine.load(target)
         config["active_model"] = target["id"]
@@ -480,14 +499,14 @@ async def switch_model(req: Request) -> dict[str, Any]:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 
-_CLOUD_PROVIDER = "openai_compatible"
+_CLOUD_PROVIDER = CLOUD_PROVIDER  # 兼容旧引用
 
 
 def _model_from_body(body: dict[str, Any], existing: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     m = dict(existing) if existing else {}
     provider = (body.get("provider") or m.get("provider") or "local").lower()
-    if provider not in ("local", _CLOUD_PROVIDER):
-        provider = "local"
+    if provider not in (LOCAL_PROVIDER, _CLOUD_PROVIDER, LOCAL_HTTP_PROVIDER):
+        provider = LOCAL_PROVIDER
     m["provider"] = provider
     m["name"] = (body.get("name") or m.get("name") or "").strip()
     m["family"] = (body.get("family") or m.get("family") or "").strip()
@@ -505,8 +524,8 @@ def _model_from_body(body: dict[str, Any], existing: Optional[dict[str, Any]] = 
     m["enable_thinking"] = bool(body.get("enable_thinking", m.get("enable_thinking", False)))
     m["preserve_thinking"] = bool(body.get("preserve_thinking", m.get("preserve_thinking", False)))
 
-    if provider == _CLOUD_PROVIDER:
-        # 云端档案：只需要接口地址 + 密钥 + 在线模型名，不加载本地权重
+    if provider in _HTTP_PROVIDERS:
+        # 云端 API 与本地 HTTP 后端同一套字段：接口地址 + 密钥（可空）+ 模型名，不加载本地权重
         base = body.get("base_url")
         base = (base if base is not None else m.get("base_url", "")) or ""
         base = str(base).strip().rstrip("/")
@@ -540,11 +559,11 @@ def _validate_model(m: dict[str, Any]) -> Optional[str]:
     """档案必填校验；返回中文错误文案，None 表示通过。"""
     if not m.get("name"):
         return "显示名称不能为空"
-    if (m.get("provider") or "local").lower() == _CLOUD_PROVIDER:
+    if (m.get("provider") or "local").lower() in _HTTP_PROVIDERS:
         if not m.get("base_url"):
-            return "接口地址不能为空，例如 https://api.deepseek.com/v1"
+            return "接口地址不能为空，例如 http://127.0.0.1:8080/v1"
         if not m.get("cloud_model"):
-            return "在线模型名不能为空，例如 deepseek-chat"
+            return "模型名不能为空（本地后端填服务商列出的模型标识）"
     elif not m.get("model"):
         return "模型文件不能为空"
     return None
@@ -597,6 +616,26 @@ def delete_model(mid: str) -> dict[str, Any]:
         config["active_model"] = config["models"][0]["id"] if config["models"] else ""
     save_config(config)
     return {"ok": True, "active": config.get("active_model")}
+
+
+def _is_lan_base(base: str) -> bool:
+    """接口地址是否指向本机 / 局域网：这类请求不出网，离线模式也允许。"""
+    raw = (base or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlparse(raw if "//" in raw else "//" + raw).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".local", ".lan", ".internal", ".localdomain")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host  # 无点主机名，如 mypc、desktop-01
+    return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
 def _cloud_candidates(base: str) -> list[str]:
@@ -661,8 +700,8 @@ async def probe_model(req: Request) -> dict[str, Any]:
             api_key = saved.get("api_key") or ""
     if not base:
         return JSONResponse({"ok": False, "error": "请先填写接口地址"}, status_code=200)
-    if _is_local_mode():
-        return JSONResponse({"ok": False, "error": "当前是本地离线模式，已禁止访问外网接口；先切回在线模式"}, status_code=200)
+    if _is_local_mode() and not _is_lan_base(base):
+        return JSONResponse({"ok": False, "error": "当前是本地离线模式，只允许探测本机/局域网接口；要连外网接口先切回在线模式"}, status_code=200)
 
     headers = {"Content-Type": "application/json"}
     if api_key:

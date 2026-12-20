@@ -28,6 +28,12 @@ MODELS_DIR = BASE_DIR / "models" / "LLM"
 _THINK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
 _TOOLCALL_RE = re.compile(r"<tool_call\b[^>]*>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
 
+# 走 OpenAI 兼容 HTTP 的接入方式：
+#   openai_compatible —— 云端 API，要外网，本地离线模式下禁用
+#   local_http        —— 本机或局域网上的推理服务（llama-server / LM Studio / Strata / Ollama …），
+#                        同样吃 /v1/chat/completions，但不该被「离线模式」拦
+_HTTP_PROVIDERS = ("openai_compatible", "local_http")
+
 
 def read_gguf_chat_template(path: str) -> str:
     """从 GGUF 元数据里取 chat template；取不到返回空串。"""
@@ -270,6 +276,8 @@ class Engine:
         self.llm: Optional[Llama] = None
         self._settings: Optional[dict] = None
         self._cloud: Optional[dict] = None
+        # 文案用的后端称呼：本地 API / 云端接口，报错时按它拼句子
+        self._cloud_label: str = "云端接口"
         self.last_error: str = ""
 
     # ---------- 路径解析 ----------
@@ -289,18 +297,20 @@ class Engine:
 
             provider = (model_cfg.get("provider") or "local").lower()
 
-            # 云端 OpenAI 兼容分支：不加载本地权重，仅保存连接配置
-            if provider == "openai_compatible":
+            # OpenAI 兼容分支（云端 API 与本地 HTTP 后端共用）：不加载本地权重，只存连接配置
+            if provider in _HTTP_PROVIDERS:
                 base_url = (model_cfg.get("base_url") or "").strip().rstrip("/")
                 cloud_model = (model_cfg.get("cloud_model") or model_cfg.get("model") or "").strip()
                 api_key = model_cfg.get("api_key") or ""
                 if not base_url or not cloud_model:
-                    raise ValueError("云端模型缺少 base_url 或 cloud_model 配置")
+                    label = "本地 HTTP 后端" if provider == "local_http" else "云端模型"
+                    raise ValueError(f"{label}缺少接口地址或模型名（base_url / 模型名）")
                 self._cloud = {
                     "base_url": base_url,
                     "cloud_model": cloud_model,
                     "api_key": api_key,
                 }
+                self._cloud_label = "本地 API" if provider == "local_http" else "云端接口"
                 self._settings = dict(model_cfg)
                 self.last_error = ""
                 return
@@ -367,6 +377,7 @@ class Engine:
             pass
         self.llm = None
         self._cloud = None
+        self._cloud_label = "云端接口"
         self._settings = None
         gc.collect()
 
@@ -426,9 +437,9 @@ class Engine:
             urls.append(b + "/v1/chat/completions")
         return urls
 
-    @staticmethod
-    def _cloud_err(code: int, text: str) -> str:
-        """把接口返回的错误翻成一句能照做的话。"""
+    def _cloud_err(self, code: int, text: str) -> str:
+        """把接口返回的错误翻成一句能照做的话（本地 API 与云端共用，文案按后端区分）。"""
+        label = self._cloud_label
         detail = ""
         try:
             obj = json.loads(text or "{}")
@@ -441,17 +452,18 @@ class Engine:
             detail = (text or "").strip()
         detail = " ".join(detail.split())[:300]
         if code in (401, 403):
-            tip = "API Key 无效或无权限，请在模型档案里重新填写密钥"
+            tip = ("本地后端拒绝访问，检查是否需要 API Key" if label == "本地 API"
+                   else "API Key 无效或无权限，请在模型档案里重新填写密钥")
         elif code == 404:
-            tip = "接口路径不存在，检查基址是否要带 /v1"
+            tip = "接口路径不存在，检查基址是否要带 /v1（多数本地后端的路径是 http://IP:端口/v1）"
         elif code == 429:
             tip = "触发限流或额度不足，稍后重试"
         elif code == 400:
-            tip = "请求被拒绝，模型名可能写错"
+            tip = "请求被拒绝，模型名可能写错（本地后端要填它 /v1/models 里列出的标识）"
         elif code >= 500:
-            tip = "在线服务端错误"
+            tip = f"{label}服务端错误"
         else:
-            tip = "在线接口返回异常"
+            tip = f"{label}返回异常"
         return f"{tip}（HTTP {code}）{('：' + detail) if detail else ''}"
 
     @staticmethod
@@ -514,8 +526,14 @@ class Engine:
                                 yield piece
                         break
         except httpx.TimeoutException as exc:
+            if self._cloud_label == "本地 API":
+                raise RuntimeError("本地 API 响应超时：后端可能还在加载模型，稍等再试或调小 max_tokens") from exc
             raise RuntimeError("在线接口响应超时：既可能是网络慢，也可能是该模型排队，换一个模型或稍后重试") from exc
         except httpx.HTTPError as exc:
+            if self._cloud_label == "本地 API":
+                raise RuntimeError(
+                    f"连不上本地 API（{type(exc).__name__}）：确认后端已启动、端口与路径对得上（如 http://127.0.0.1:8080/v1）"
+                ) from exc
             raise RuntimeError(f"连不上在线接口（{type(exc).__name__}）：检查网络、代理与接口地址") from exc
 
         # 推理类模型（R1 等）可能只给 reasoning_content：把它当正文输出，避免整段空回答
