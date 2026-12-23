@@ -50,7 +50,8 @@
   .unload-btn:disabled{opacity:.4;cursor:not-allowed}
   .rag-box{margin-bottom:10px;border:1px solid var(--border);border-radius: 3px;background:var(--panel2);padding:8px 10px}
   .rag-head{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--sub);margin-bottom:6px}
-  .rag-attach{cursor:pointer;color:var(--text);font-size:13px}
+  .rag-attach{cursor:pointer;color:var(--text);font-size:13px;display:inline-flex;align-items:center;gap:3px}
+  .rag-attach-t{font-size:11px;letter-spacing:.02em}
   .rag-box.drop-hot{border-color:var(--accent,#7c5cff);box-shadow:0 0 0 2px rgba(124,92,255,.18) inset}
   .rag-toggle{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--sub);margin-bottom:6px;cursor:pointer}
   .rag-list{display:flex;flex-direction:column;gap:4px}
@@ -286,7 +287,8 @@
   .pkg-btn:hover{color:var(--text)}
   .rag-sum{flex:none;color:var(--sub);cursor:pointer;font-size:11px;line-height:1;padding:2px 4px}
   .rag-sum:hover{color:var(--text)}
-  .tool-modal{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:40;display:flex;align-items:center;justify-content:center}
+  /* 弹窗层级 70：必须高于资料库抽屉（scrim 60 / drawer 61），否则从抽屉里打开的弹窗被遮罩压住（0.6.20） */
+  .tool-modal{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:70;display:flex;align-items:center;justify-content:center}
   .tool-modal.hidden{display:none}
 #localBox.hidden,#cloudBox.hidden,#cloudPresetRow.hidden{display:none}
   .tool-panel{width:min(560px,92vw);background:var(--panel);border:1px solid var(--border);border-radius: 3px;padding:18px;display:flex;flex-direction:column;gap:12px;max-height:86vh}
@@ -448,6 +450,7 @@
   .drawer-pane .skill-list{max-height:none}
   .drawer-foot{padding:10px 14px;border-top:1px solid var(--border)}
   .drawer-foot .pkg-btn{width:100%;margin:0}
+  .lib-drawer:focus{outline:none}
   @media (max-width:760px){ .lib-drawer{width:92vw} }
 </style>
 </head>
@@ -469,9 +472,9 @@
     </div>
     <button class="new-btn" id="newBtn">＋ 新建对话</button>
     <div class="lib-row" id="libRow">
-      <button class="lib-chip" type="button" data-lib="rag" title="知识库：对话可检索的文档，点开管理"><span>知识</span><b id="cntRag">0</b></button>
-      <button class="lib-chip" type="button" data-lib="files" title="文件：工作区可读写文件，点开管理"><span>文件</span><b id="cntFile">0</b></button>
-      <button class="lib-chip" type="button" data-lib="skills" title="技能：可调用的技能包，点开管理"><span>技能</span><b id="cntSkill">0</b></button>
+      <button class="lib-chip" type="button" data-lib="rag" aria-haspopup="dialog" aria-controls="libDrawer" aria-expanded="false" title="知识库：对话可检索的文档，点开管理"><span>知识</span><b id="cntRag">0</b></button>
+      <button class="lib-chip" type="button" data-lib="files" aria-haspopup="dialog" aria-controls="libDrawer" aria-expanded="false" title="文件：工作区可读写文件，点开管理"><span>文件</span><b id="cntFile">0</b></button>
+      <button class="lib-chip" type="button" data-lib="skills" aria-haspopup="dialog" aria-controls="libDrawer" aria-expanded="false" title="技能：可调用的技能包，点开管理"><span>技能</span><b id="cntSkill">0</b></button>
     </div>
     <div class="conv-search">
       <input id="convSearch" type="search" placeholder="搜索对话内容…" autocomplete="off">
@@ -558,23 +561,23 @@
   </main>
 
   <div class="drawer-scrim" id="libScrim"></div>
-  <aside class="lib-drawer" id="libDrawer">
+  <aside class="lib-drawer" id="libDrawer" role="dialog" aria-modal="true" aria-label="资料库" tabindex="-1">
     <div class="drawer-head">
       <span>资料库</span>
       <button class="drawer-close" id="libDrawerClose" type="button" title="关闭（Esc）">✕</button>
     </div>
-    <div class="drawer-tabs">
-      <button class="drawer-tab active" type="button" data-tab="rag">知识库</button>
-      <button class="drawer-tab" type="button" data-tab="files">文件</button>
-      <button class="drawer-tab" type="button" data-tab="skills">技能</button>
+    <div class="drawer-tabs" role="tablist" aria-label="资料库分区">
+      <button class="drawer-tab active" type="button" role="tab" aria-selected="true" data-tab="rag">知识库</button>
+      <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-tab="files">文件</button>
+      <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-tab="skills">技能</button>
     </div>
     <div class="drawer-body">
-      <div class="drawer-pane active" data-pane="rag">
+      <div class="drawer-pane active" role="tabpanel" data-pane="rag">
     <div class="rag-box" id="ragBox">
       <div class="rag-head">
         <span>知识库</span>
         <span class="rag-attach" id="ragTestToggle" title="检索测试：输入一句话，直接看会召回哪些片段、分数多少">🔍</span>
-<label class="rag-attach" title="上传 TXT / DOCX / PDF / MD / CSV / HTML / XLSX / PPTX，可多选批量入库">📄<input type="file" id="ragFile" multiple accept=".txt,.docx,.pdf,.md,.markdown,.csv,.html,.htm,.xlsx,.pptx" hidden></label>
+<label class="rag-attach" title="上传 TXT / DOCX / PDF / MD / CSV / HTML / XLSX / PPTX，可多选批量入库">📄<span class="rag-attach-t">上传</span><input type="file" id="ragFile" multiple accept=".txt,.docx,.pdf,.md,.markdown,.csv,.html,.htm,.xlsx,.pptx" hidden></label>
         <label class="rag-attach" title="选择整个目录，递归导入其中受支持的文档（保留相对路径）">📁<input type="file" id="ragDir" webkitdirectory directory multiple hidden></label>
         <label class="rag-attach" title="上传 zip 资料包，解压后批量导入其中受支持文档（保留包内相对路径）">🗜<input type="file" id="ragZip" accept=".zip" hidden></label>
         <input type="file" id="ragReindexFile" accept=".txt,.docx,.pdf,.md,.markdown,.csv,.html,.htm,.xlsx,.pptx" hidden>
@@ -594,14 +597,14 @@
       <div class="rag-list" id="ragList"></div>
     </div>
       </div>
-      <div class="drawer-pane" data-pane="files">
+      <div class="drawer-pane" role="tabpanel" data-pane="files">
     <div class="rag-box">
       <div class="rag-head"><span>文件（可读写）</span></div>
       <label class="rag-toggle"><input type="checkbox" id="fileToRag"> 上传时同时加入知识库</label>
       <div class="rag-list" id="fileList"></div>
     </div>
       </div>
-      <div class="drawer-pane" data-pane="skills">
+      <div class="drawer-pane" role="tabpanel" data-pane="skills">
     <div class="rag-box" id="skillsBox">
       <div class="rag-head">
         <span>技能（<span id="skillCount">0</span>）</span>
@@ -1216,7 +1219,7 @@ async function loadDocs(){
 
   const box=$('ragList'); box.innerHTML='';
   const visible=state.docs.filter(doc=>!state.tagFilter||(doc.tags||[]).includes(state.tagFilter));
-  if(!visible.length){box.innerHTML='<div style="opacity:.5;font-size:12px;padding:4px 2px">暂无文档</div>';return;}
+  if(!visible.length){box.innerHTML='<div style="opacity:.5;font-size:12px;padding:4px 2px;line-height:1.6">'+(state.docs.length?'该标签下暂无文档':'暂无文档 —— 点上方「📄 上传」，或把文件直接拖进这里')+'</div>';return;}
   visible.forEach(doc=>{
     const el=document.createElement('div'); el.className='rag-item';
     const tagEls=(doc.tags||[]).map(t=>{
@@ -2720,7 +2723,12 @@ function stopStream(){
 }
 $('sendBtn').onclick=()=>{ if(state.sending){ stopStream(); } else { send(); } };
 document.addEventListener('keydown',e=>{
-  if(e.key==='Escape' && state.sending){ e.preventDefault(); stopStream(); }
+  if(e.key!=='Escape' || !state.sending) return;
+  // 上层浮层优先：有弹窗/抽屉时不抢 Esc（由资料库脚本接管），避免误停生成（0.6.20）
+  if(document.querySelector('.tool-modal:not(.hidden)')) return;
+  const _dr=document.getElementById('libDrawer');
+  if(_dr && _dr.classList.contains('on')) return;
+  e.preventDefault(); stopStream();
 });
 $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
 
@@ -3091,19 +3099,67 @@ setInterval(refreshHealth,3000);
 (function(){
   var $=function(id){return document.getElementById(id);};
   var drawer=$('libDrawer'), scrim=$('libScrim');
+  var lastFocus=null;
+  // 抽屉打开期间把这仨置 inert：Tab 不再穿到被遮住的侧栏/主区（0.6.20）
+  var INERT_SEL=['.app > .sidebar','.app > .main','.settings'];
+  function setInert(on){
+    INERT_SEL.forEach(function(sel){
+      var el=document.querySelector(sel); if(!el) return;
+      if(on){ el.setAttribute('inert',''); } else { el.removeAttribute('inert'); }
+    });
+  }
   function tab(name){
-    document.querySelectorAll('.drawer-tab').forEach(function(b){b.classList.toggle('active',b.dataset.tab===name);});
+    document.querySelectorAll('.drawer-tab').forEach(function(b){
+      var on=b.dataset.tab===name;
+      b.classList.toggle('active',on);
+      b.setAttribute('aria-selected',on?'true':'false');
+    });
     document.querySelectorAll('.drawer-pane').forEach(function(p){p.classList.toggle('active',p.dataset.pane===name);});
   }
-  function open(n){ if(!drawer)return; drawer.classList.add('on'); scrim.classList.add('on'); if(n)tab(n); }
-  function close(){ if(!drawer)return; drawer.classList.remove('on'); scrim.classList.remove('on'); }
+  function syncChips(){
+    var on=!!(drawer&&drawer.classList.contains('on'));
+    document.querySelectorAll('.lib-chip').forEach(function(c){
+      c.setAttribute('aria-expanded',on?'true':'false');
+    });
+  }
+  function open(n){
+    if(!drawer)return;
+    if(!drawer.classList.contains('on')) lastFocus=document.activeElement;
+    drawer.classList.add('on'); scrim.classList.add('on'); if(n)tab(n);
+    setInert(true); syncChips();
+    setTimeout(function(){ try{ drawer.focus({preventScroll:true}); }catch(e){} },40);
+  }
+  function close(){
+    if(!drawer)return;
+    drawer.classList.remove('on'); scrim.classList.remove('on');
+    setInert(false); syncChips();
+    var t=lastFocus; lastFocus=null;
+    if(t&&t.focus){ try{ t.focus(); }catch(e){} }
+  }
+  function topModal(){
+    var m=document.querySelectorAll('.tool-modal:not(.hidden)');
+    return m.length?m[m.length-1]:null;
+  }
   document.querySelectorAll('.lib-chip').forEach(function(c){
     c.addEventListener('click',function(){ open(c.dataset.lib); });
   });
   if($('libDrawerClose')) $('libDrawerClose').addEventListener('click',close);
   if(scrim) scrim.addEventListener('click',close);
-  document.addEventListener('keydown',function(e){ if(e.key==='Escape') close(); });
+  // Esc 单一入口（capture 抢在业务监听之前）：最上层浮层优先；关抽屉不打断生成（0.6.20）
+  document.addEventListener('keydown',function(e){
+    if(e.key!=='Escape') return;
+    var m=topModal();
+    if(m){
+      var btn=m.querySelector('.tool-close');
+      if(btn){ btn.click(); } else { m.classList.add('hidden'); }
+      e.preventDefault(); e.stopPropagation(); return;
+    }
+    if(drawer&&drawer.classList.contains('on')){
+      close(); e.preventDefault(); e.stopPropagation();
+    }
+  },true);
   document.querySelectorAll('.drawer-tab').forEach(function(b){ b.addEventListener('click',function(){tab(b.dataset.tab);}); });
+  syncChips();
 
   var wm=$('wsMenu'), wb=$('wsMoreBtn');
   if(wm&&wb){
