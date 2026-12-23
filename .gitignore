@@ -31,6 +31,7 @@ backups/
 *.bak
 *.bak-*
 _probe/
+_preview/
 
 # ---- 常规 ----
 __pycache__/
