@@ -110,8 +110,14 @@
   .pop-down .pop-menu{bottom:auto;top:calc(100% + 6px);left:auto;right:0}
   .ctx-usage.compact{font-size:10.5px;color:var(--sub);opacity:.85;white-space:nowrap}
   /* 消息底下的动作：平时不占视觉，悬停/聚焦/展开才出现 */
-  .msg-actions{opacity:0;pointer-events:none;transition:opacity .12s;position:relative}
-  .msg:hover .msg-actions,.msg-actions.open,.msg-actions:focus-within{opacity:1;pointer-events:auto}
+  /* 常驻三个主按钮（引用 / 朗读 / 更多）：平时半透明占位，让人一眼看出这里有东西；
+     次要动作（导出 / 重生成 / 编辑重发 / 分叉）悬停、聚焦或 ⋯ 展开时才放出来，平时不占宽度 */
+  .msg-actions{opacity:.5;pointer-events:auto;transition:opacity .12s;position:relative}
+  .msg-actions > button:not(.primary){display:none}
+  .msg:hover .msg-actions,.msg-actions.open,.msg-actions:focus-within{opacity:1}
+  .msg:hover .msg-actions > button:not(.primary),.msg-actions.open > button:not(.primary),.msg-actions:focus-within > button:not(.primary){display:inline-flex}
+  .msg-actions > button.primary{opacity:.85}
+  .msg:hover .msg-actions > button.primary{opacity:1}
   .msg-more-menu{display:none;position:absolute;right:0;bottom:calc(100% + 4px);flex-direction:column;gap:2px;padding:4px;min-width:122px;background:var(--panel2);border:1px solid var(--border);border-radius: 3px;box-shadow:0 10px 26px rgba(0,0,0,.3);z-index:56}
   .msg-actions.open .msg-more-menu{display:flex}
   .msg-more-menu .msg-speak{border:none;background:transparent;text-align:left;padding:4px 8px;white-space:nowrap;width:100%}
@@ -2012,11 +2018,11 @@ function buildActions(m, idx){
     return b;
   };
   // 常用两个留在外面：引用 / 朗读
-  const quote=mk('💬','引用这条继续追问');
+  const quote=mk('💬','引用这条继续追问','primary');
   quote.onclick=()=>setQuote(m);
   actions.appendChild(quote);
   if(m.role==='assistant'){
-    const sp=mk('🔊','朗读本条（系统语音，离线）');
+    const sp=mk('🔊','朗读本条（系统语音，离线）','primary');
     sp.onclick=()=>speakText(m.content, sp);
     actions.appendChild(sp);
   }
@@ -2041,7 +2047,7 @@ function buildActions(m, idx){
     br.onclick=()=>branchConv(idx);
     menu.appendChild(br);
   }
-  const more=mk('⋯','更多操作');
+  const more=mk('⋯','更多操作','primary');
   more.className+=' msg-more';
   more.onclick=(e)=>{ e.stopPropagation(); actions.classList.toggle('open'); };
   actions.appendChild(more);
