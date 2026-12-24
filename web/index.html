@@ -109,10 +109,26 @@
   .pop-menu .ctl-btn:hover,.pop-menu .icon-btn:hover{background:var(--panel3);color:var(--text)}
   .pop-down .pop-menu{bottom:auto;top:calc(100% + 6px);left:auto;right:0}
   .ctx-usage.compact{font-size:10.5px;color:var(--sub);opacity:.85;white-space:nowrap}
+  /* P5：思考过程折叠面板 */
+  .think-box{margin:0 0 8px;border:1px solid var(--border);border-radius:3px;background:var(--panel2);font-size:12px}
+  .think-box>summary{list-style:none;display:flex;align-items:center;gap:6px;padding:5px 9px;color:var(--sub);
+    cursor:pointer;user-select:none;font-size:11.5px}
+  .think-box>summary::-webkit-details-marker{display:none}
+  .think-box>summary::before{content:"▸";font-size:10px;opacity:.75;flex:none}
+  .think-box[open]>summary::before{content:"▾"}
+  .think-box>summary:hover{color:var(--text)}
+  .think-box.streaming>summary{color:var(--accent)}
+  .think-box .tk-body{padding:4px 10px 9px;color:var(--sub);white-space:pre-wrap;line-height:1.62;
+    max-height:260px;overflow:auto;border-top:1px dashed var(--border);font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  /* P3：每条回答下方的速度行（首字延迟 · 解码速度） */
+  .msg-meta{display:flex;gap:8px;align-items:center;margin-top:5px;font-size:10.5px;color:var(--sub);
+    opacity:.78;font-family:Consolas,monospace;letter-spacing:.2px}
+  .msg:hover .msg-meta{opacity:1}
   /* 消息底下的动作：平时不占视觉，悬停/聚焦/展开才出现 */
   /* 常驻三个主按钮（引用 / 朗读 / 更多）：平时半透明占位，让人一眼看出这里有东西；
      次要动作（导出 / 重生成 / 编辑重发 / 分叉）悬停、聚焦或 ⋯ 展开时才放出来，平时不占宽度 */
   .msg-actions{opacity:.5;pointer-events:auto;transition:opacity .12s;position:relative}
+  html[data-theme="light"] .msg-actions{opacity:.72}
   .msg-actions > button:not(.primary){display:none}
   .msg:hover .msg-actions,.msg-actions.open,.msg-actions:focus-within{opacity:1}
   .msg:hover .msg-actions > button:not(.primary),.msg-actions.open > button:not(.primary),.msg-actions:focus-within > button:not(.primary){display:inline-flex}
@@ -122,9 +138,10 @@
   .msg-actions.open .msg-more-menu{display:flex}
   .msg-more-menu .msg-speak{border:none;background:transparent;text-align:left;padding:4px 8px;white-space:nowrap;width:100%}
   .msg-more-menu .msg-speak:hover{background:var(--panel3)}
-  /* 左栏：动作浮出时给标题让位，不再压字（实测动作组宽 ~86px，留 94px） */
+  /* 左栏：动作组宽约 86px，右侧常驻留 94px 给动作区。
+     以前只在悬停时加 padding，标题可用宽度突变、省略号会跳一下；改成常驻留白，宽度恒定。 */
   .conv-actions{gap:3px;padding:2px 5px}
-  .conv-item:hover,.conv-item.active{padding-right:94px}
+  .conv-item{padding-right:94px}
   .conv-search{display:flex;align-items:center;gap:6px;margin:0 0 6px}
   .conv-search input{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--border);border-radius: 3px;color:var(--text);font-size:12px;padding:6px 8px;outline:none}
   .conv-search input:focus{border-color:var(--accent)}
@@ -545,10 +562,10 @@
       <div class="topbar-model">
         <div class="model-status"><span class="dot" id="modelDot"></span><span id="modelStatus">模型加载中…</span><span id="modelFit" class="model-fit"></span></div>
         <select id="modelSelect" class="model-select" title="切换模型"></select>
+        <button class="ctl-btn" id="unloadBtn" title="卸载当前模型，释放显存（下次对话自动重新加载）">⏏ 卸载显存</button>
         <div class="pop pop-down" id="topMorePop">
-          <button type="button" class="ctl-btn pop-trigger" id="topMoreBtn" title="卸载显存 / 模型档案 / 参数">⚙</button>
+          <button type="button" class="ctl-btn pop-trigger" id="topMoreBtn" title="模型档案 / 参数">⚙</button>
           <div class="pop-menu">
-            <button class="ctl-btn" id="unloadBtn" title="卸载当前模型，释放显存（下次对话自动重新加载）">⏏ 卸载显存</button>
             <button class="ctl-btn" id="modelManageBtn" title="新增 / 编辑 / 删除模型档案">⚙ 模型档案</button>
             <button class="ctl-btn" id="settingsBtn" title="采样参数 / 能力开关">参数</button>
           </div>
@@ -581,7 +598,6 @@
           <span class="pill-body"><b>页面文件</b><span id="monSwap" class="pill-val">—</span></span>
         </div>
       </div>
-      <button class="mon-settings-btn" id="monSettingsBtn" type="button" title="监控设置">⚙</button>
     </div>
 
     <section class="messages" id="messages">
@@ -623,6 +639,7 @@
         </div>
         <div class="composer-right">
           <span class="ctx-usage compact" id="ctxUsage" title="本轮实际送进模型的上下文用量；超预算时旧消息会被自动裁掉">上下文 —</span>
+          <span class="ctx-usage compact" id="speedChip" title="最近一次回答的首字延迟与解码速度">⚡ —</span>
           <span id="netStatus" class="net-status"></span>
           <div class="net-switch" id="netSwitch" title="在线：允许联网搜索 / 抓取 / 云端模型；本地：应用级离线，不发起任何外网请求">
             <button type="button" class="net-opt" data-mode="online">在线</button>
@@ -906,6 +923,8 @@
       <label class="form-check"><input type="checkbox" id="cloudVision"> <span id="cloudVisionLabel">该在线模型支持看图（多模态）</span></label>
       <label class="form-check"><input type="checkbox" id="cloudClearKey"> 清除已保存的密钥（改用免密接口时勾选）</label>
     </div>
+    <label class="form-check"><input type="checkbox" id="modelThinking"> 该模型走思考模式（回答前先写思考过程，界面上折叠成「已思考」）</label>
+    <div style="font-size:12px;line-height:1.55;color:var(--muted,#8a97a6);margin:-4px 0 10px 21px">Qwen3 这类模型勾上后由模板注入思考头；勾了没反应说明这个 gguf 的模板不支持，或不吐思考过程。改完需重载模型生效。</div>
     <div class="form-row"><label>标签</label><input id="modelTags" placeholder="写作, 台词, 看图（逗号分隔）"></div>
     <div class="form-row"><label>上下文</label><input id="modelCtx" type="number" min="256" value="8192"><span class="form-hint" id="modelCtxHint">本地 GGUF 按实际 n_ctx 填，云端填模型上限（常见 32768 / 131072）</span></div>
     <div class="form-row"><label>备注</label><input id="modelNote" placeholder="适用场景说明"></div>
@@ -2004,7 +2023,9 @@ function msgNode(m, idx){
   const bodyHtml=m.role==='assistant'?renderMd(m.content):escapeHtml(m.content);
   const srcHtml=m.sources?sourcesBlock(m.sources,m.sourceQuery||''):'';
   const stopHtml=m.interrupted?'<span class="stop-tag" title="这条回答是被手动停止的，只保存了已生成的部分">已停止</span>':'';
-  el.innerHTML=`<div class="avatar">${av}</div><div class="bubble"><div class="bubble-body">${imgs}${media}${bodyHtml}${stopHtml}${srcHtml}</div></div>`;
+  const speedHtml=(m.role==='assistant'&&m.metrics)?`<div class="msg-meta" title="${speedTip(m.metrics)}">${fmtSpeed(m.metrics)}</div>`:'';
+  const thinkHtml=(m.role==='assistant'&&m.thinking)?`<details class="think-box"><summary>💭 已思考 · 点击展开</summary><div class="tk-body">${escapeHtml(m.thinking)}</div></details>`:'';
+  el.innerHTML=`<div class="avatar">${av}</div><div class="bubble">${thinkHtml}<div class="bubble-body">${imgs}${media}${bodyHtml}${stopHtml}${srcHtml}</div>${speedHtml}</div>`;
   el.querySelector('.bubble').appendChild(buildActions(m, idx));
   return el;
 }
@@ -2399,6 +2420,7 @@ function modelFormReset(){
   editingModelId=null; editingProvider='local';
   ['modelName','modelFamily','modelFile','modelMmproj','modelTags','modelNote','cloudBase','cloudKey','cloudModelName'].forEach(i=>{const el=$(i); if(el) el.value='';});
   $('modelCtx').value=8192; $('modelVision').checked=false;
+  if($('modelThinking')) $('modelThinking').checked=false;
   if($('cloudVision')) $('cloudVision').checked=false;
   if($('cloudClearKey')) $('cloudClearKey').checked=false;
   $('cloudKey').placeholder='sk-…（编辑时留空＝不改动已存密钥）';
@@ -2425,6 +2447,7 @@ function renderModelList(){
       $('modelTags').value=(m.tags||[]).join(', ');
       $('modelCtx').value=m.n_ctx||PROV_DEFAULT_CTX[editingProvider];
       $('modelNote').value=m.note||'';
+      if($('modelThinking')) $('modelThinking').checked=!!m.enable_thinking;
       if(isCloud){
         $('cloudBase').value=m.base_url||''; $('cloudModelName').value=m.cloud_model||m.model||'';
         $('cloudKey').value='';
@@ -2489,6 +2512,10 @@ async function saveModel(){
   const defCtx=PROV_DEFAULT_CTX[provider];
   const payload={name,provider,family:$('modelFamily').value.trim(),tags:$('modelTags').value,
     n_ctx:parseInt($('modelCtx').value,10)||defCtx,note:$('modelNote').value.trim()};
+  // 思考模式：enable_thinking 决定模板是否注入思考头；preserve_thinking 让模板别把
+  // 历史里的思考段剥掉（否则多轮时模型看不到自己上一轮的推理，容易被问住）
+  const _think=$('modelThinking')?$('modelThinking').checked:false;
+  payload.enable_thinking=_think; payload.preserve_thinking=_think;
   if(isHttpProv(provider)){
     payload.base_url=$('cloudBase').value.trim();
     payload.cloud_model=$('cloudModelName').value.trim();
@@ -2740,9 +2767,8 @@ function paintCtxUsage(u){
   const el=$('ctxUsage'); if(!el) return;
   const used=Number(u.prompt_tokens)||0, ctx=Number(u.n_ctx)||0, keep=Number(u.max_tokens)||0;
   const pct=ctx?used/ctx:0, cut=Number(u.dropped)||0;
-  el.textContent='上下文 '+fmtTok(used)+' / '+fmtTok(ctx)
-    +(cut?('（已裁 '+cut+' 条旧消息）'):'')
-    +(keep?(' · 预留输出 '+fmtTok(keep)):'');
+  // 主文案只给百分比（技术细节放 title）：底栏是常驻信息，不该长期写着 1.7k / 16k · 预留输出 1.0k
+  el.textContent = ctx ? ('上下文 '+Math.round(pct*100)+'%') : '上下文 —';
   el.classList.toggle('warn', pct>=0.7 && pct<0.9);
   el.classList.toggle('full', pct>=0.9);
   // 顶部细进度条：70% 黄，90% 红——比右下角小灰字更容易看见
@@ -2798,6 +2824,7 @@ async function send(opts){
   appendMsg(userMsg); state.messages.push(userMsg);
   state.images=[]; renderPreview(); if(!replay) $('input').value=''; clearQuote();
 
+  paintSpeed(null);
   const aiMsg={role:'assistant',content:'',images:[],media:[],mem:[]};
   const aiNode=msgNode(aiMsg); $('messages').appendChild(aiNode);
   const bubble=aiNode.querySelector('.bubble-body');
@@ -2807,6 +2834,36 @@ async function send(opts){
   // 出图这类工具一跑就是几十秒，期间没有字流，靠走秒让用户知道没卡死
   const repaint=()=>{bubble.innerHTML=toolTip+imagesBlock(aiMsg.images,true)+mediaBlock(aiMsg.media)+renderMd(answer)+(aiMsg.interrupted?'<span class="stop-tag" title="手动停止，只保存了已生成的部分">已停止</span>':'')+sourcesBlock(aiMsg.sources,aiMsg.sourceQuery||'')+memBlock(aiMsg.mem); $('messages').scrollTop=$('messages').scrollHeight;};
   const stopWait=()=>{ if(waitTimer){ clearInterval(waitTimer); waitTimer=null; } };
+  // P5：思考块。边收边写，默认折叠；正文一开始或收尾时把标签换成「已思考 N 秒」
+  let thinkEl=null, thinkText='', thinkT0=0, thinkTimer=null;
+  const thinkOpen=()=>{
+    if(thinkEl) return thinkEl;
+    thinkT0=Date.now();
+    thinkEl=document.createElement('details');
+    thinkEl.className='think-box streaming';
+    thinkEl.innerHTML='<summary><span class="tk-label">💭 思考中…</span></summary><div class="tk-body"></div>';
+    bubble.parentNode.insertBefore(thinkEl, bubble);
+    thinkTimer=setInterval(()=>{
+      const lab=thinkEl&&thinkEl.querySelector('.tk-label');
+      if(lab) lab.textContent='💭 思考中 '+Math.floor((Date.now()-thinkT0)/1000)+'s';
+    },500);
+    return thinkEl;
+  };
+  const thinkPush=(t)=>{
+    const el=thinkOpen(); thinkText+=t;
+    const body=el.querySelector('.tk-body'); body.textContent=thinkText;
+    body.scrollTop=body.scrollHeight;
+    $('messages').scrollTop=$('messages').scrollHeight;
+  };
+  const thinkDone=()=>{
+    if(!thinkEl) return;
+    if(thinkTimer){ clearInterval(thinkTimer); thinkTimer=null; }
+    thinkEl.classList.remove('streaming');
+    const sec=Math.max(1,Math.round((Date.now()-thinkT0)/1000));
+    const lab=thinkEl.querySelector('.tk-label');
+    if(lab) lab.textContent='💭 已思考 '+sec+'s · 点击展开';
+    thinkEl.open=false;
+  };
 
   try{
     const resp=await fetch('/api/chat/stream',{
@@ -2822,7 +2879,7 @@ async function send(opts){
       for(const line of lines){
         if(!line.startsWith('data:'))continue;
         const json=JSON.parse(line.slice(5).trim());
-        if(json.type==='delta'){stopWait(); answer+=json.text; repaint();}
+        if(json.type==='delta'){stopWait(); thinkDone(); answer+=json.text; repaint();}
         else if(json.type==='warning'){toolTip+='<div class="tool-tip" style="color:var(--err)">⚠️ '+escapeHtml(json.text||'')+'</div>'; repaint();}
         else if(json.type==='sources'){aiMsg.sources=json.sources; aiMsg.sourceQuery=json.query||''; repaint();}
         else if(json.type==='notice'){stopWait(); toolTip='<div class="tool-tip">⏳ '+escapeHtml(json.text||'')+'</div>'; repaint();}
@@ -2853,7 +2910,11 @@ async function send(opts){
           }
         }
         else if(json.type==='usage'){ paintCtxUsage(json); }
-        else if(json.type==='done'){stopWait(); answer=json.message.content; aiMsg.content=answer; state.messages.push(aiMsg); repaint();}
+        else if(json.type==='speed'){ aiMsg.metrics=json; paintSpeed(json); paintMsgSpeed(aiMsg, json); }
+        else if(json.type==='think'){ stopWait(); thinkPush(json.text||''); }
+        else if(json.type==='done'){stopWait(); thinkDone(); answer=json.message.content; aiMsg.content=answer;
+          if(thinkText) aiMsg.thinking=thinkText;
+          state.messages.push(aiMsg); repaint();}
         else if(json.type==='followups'){ renderFollowups(aiNode, json.items||[]); }
         else if(json.type==='cancelled'){stopWait(); answer=json.partial||answer; aiMsg.content=answer; aiMsg.interrupted=true; if(!state.messages.includes(aiMsg)) state.messages.push(aiMsg); repaint();}
         else if(json.type==='error'){stopWait(); bubble.innerHTML=`<span style="color:var(--err)">${escapeHtml(json.error)}</span>`;}
@@ -2890,6 +2951,43 @@ document.addEventListener('keydown',e=>{
   e.preventDefault(); stopStream();
 });
 $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
+
+// ---------- P3 速度指标 ----------
+// fmtSpeed：一处出「0.62s · 41 tok/s」这种短口径；approx（云端按字符估算）前面加 ≈
+function fmtSpeed(m){
+  if(!m||!m.ttft_ms) return '—';
+  const t=m.ttft_ms/1000;
+  const tt=t<10?t.toFixed(2):String(Math.round(t));
+  const v=m.tps?(m.tps<10?m.tps.toFixed(1):String(Math.round(m.tps))):'—';
+  return tt+'s · '+(m.approx?'≈':'')+v+' tok/s';
+}
+function speedTip(m){
+  if(!m) return '';
+  const parts=[];
+  parts.push('首字 '+(m.ttft_ms/1000).toFixed(2)+'s（不含加载与提示词组装）');
+  parts.push('解码 '+(m.tps||0)+' tok/s'+(m.approx?'（云端按字符估算）':'（本机分词器计数）'));
+  parts.push('输出 '+(m.out_tokens||0)+' tokens');
+  parts.push('整轮 '+((m.total_ms||0)/1000).toFixed(1)+'s');
+  if(m.load_ms) parts.push('含模型加载 '+(m.load_ms/1000).toFixed(1)+'s');
+  if(m.model) parts.push('模型 '+m.model);
+  return parts.join('｜');
+}
+function paintSpeed(m){
+  const el=$('speedChip'); if(!el) return;
+  el.textContent=m?('⚡ '+fmtSpeed(m)):'⚡ —';
+  el.title=speedTip(m)||'最近一次回答的首字延迟与解码速度';
+}
+// 流式回答在流里创建，msgNode 早已渲染完，speed 事件到达时要单独把这条消息的速度行补上
+function paintMsgSpeed(m, metrics){
+  if(!metrics) return;
+  const bubble=document.querySelector('.msg.assistant:last-of-type .bubble')
+    || (document.querySelectorAll('.msg.assistant .bubble')[document.querySelectorAll('.msg.assistant .bubble').length-1]);
+  if(!bubble) return;
+  let el=bubble.querySelector('.msg-meta');
+  if(!el){ el=document.createElement('div'); el.className='msg-meta'; bubble.appendChild(el); }
+  el.textContent=fmtSpeed(metrics);
+  el.title=speedTip(metrics);
+}
 
 // ---------- 监控与状态 ----------
 async function refreshHealth(){
@@ -3207,6 +3305,8 @@ async function refreshHealth(){
 
   const settingsBtn = $('monSettingsBtn');
   const settingsMenu = $('monSettingsMenu');
+  // 0.6.25：监控条末尾的齿轮已按基座口径去掉，这里整段监听跟着失效即可（面板保留在 DOM 里不影响取值）
+  if (settingsBtn && settingsMenu) {
   settingsBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     if (settingsMenu.hidden) {
@@ -3226,6 +3326,7 @@ async function refreshHealth(){
       settingsMenu.hidden = true;
     }
   });
+  }
 
   applyMonPref();
   renderMonMenu();
@@ -3368,3 +3469,4 @@ setInterval(refreshHealth,3000);
 </script>
 </body>
 </html>
+

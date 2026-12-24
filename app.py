@@ -56,7 +56,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.23"
+APP_VERSION = "0.6.25"
 
 # 接入方式三选一：
 #   local            —— 进程内 llama.cpp 直接吃 GGUF
@@ -1705,6 +1705,91 @@ def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
     return {}, "顶层不是 JSON 对象"
 
 
+class _ThinkSplitter:
+    """把思考过程从正文流里拆出来。
+
+    本地 GGUF 走 llama.cpp 的 Jinja 模板时，思考段的形态不统一：Qwen3 常直接
+    吐「思考正文 + 闭标签 + 回答」，也有带 ` thinking…` 完整标签的。
+    这里按「开标签 / 闭标签都认」处理：
+      · 见到开标签：之前的算正文，之后进思考态；
+      · 思考态里见到闭标签：之前的算思考，之后回正文；
+      · 没开标签就直接遇到闭标签：说明前面全段都是思考，一并归到思考里。
+    标签可能被切在两个增量之间，所以每次只放出「确定不是标签前缀」的部分。
+    """
+
+    # 标签用拼接构造：源码里不出现真实标签字面量（上一版写成字面量时被吞成了空串）
+    OPEN = "<" + "think" + ">"
+    CLOSE = "<" + "/think" + ">"
+
+    def __init__(self, lead: bool = False) -> None:
+        self.buf = ""
+        # lead=True：模型开了思考模式（Qwen3 那类模板会把思考头塞进 prompt），
+        # 输出从思考正文直接开始、末尾只给一个闭标签，这里就先当思考态起步。
+        self.in_think = bool(lead)
+        self.lead = bool(lead)
+
+    @staticmethod
+    def _tail_prefix(s: str, tag: str) -> int:
+        """s 末尾与 tag 前缀重合的最长长度（用于把半个标签留在缓冲里）。"""
+        if not tag:
+            return 0
+        for k in range(min(len(s), len(tag) - 1), 0, -1):
+            if tag.startswith(s[-k:]):
+                return k
+        return 0
+
+    def feed(self, piece: str) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        self.buf += piece or ""
+        while self.buf:
+            if not self.in_think:
+                i = self.buf.find(self.OPEN)
+                j = self.buf.find(self.CLOSE) if self.CLOSE else -1
+                if j >= 0 and (i < 0 or j < i):
+                    # 没有开标签却先闭标签：闭标签之前的内容整段当思考
+                    if j > 0:
+                        out.append(("think", self.buf[:j]))
+                    self.buf = self.buf[j + len(self.CLOSE):]
+                    self.in_think = False
+                    continue
+                if i < 0:
+                    keep = self._tail_prefix(self.buf, self.OPEN)
+                    keep = max(keep, self._tail_prefix(self.buf, self.CLOSE))
+                    if len(self.buf) > keep:
+                        out.append(("delta", self.buf[:len(self.buf) - keep]))
+                        self.buf = self.buf[len(self.buf) - keep:] if keep else ""
+                    break
+                if i > 0:
+                    out.append(("delta", self.buf[:i]))
+                self.buf = self.buf[i + len(self.OPEN):]
+                self.in_think = True
+            else:
+                # lead 模式从思考态起步，但模型有时仍会把开标签原样吐出来，先剥掉
+                if self.buf.startswith(self.OPEN):
+                    self.buf = self.buf[len(self.OPEN):]
+                    continue
+                if self.buf and self.OPEN.startswith(self.buf):
+                    break  # 可能是开标签的前半截，等下一块
+                j = self.buf.find(self.CLOSE) if self.CLOSE else -1
+                if j < 0:
+                    keep = self._tail_prefix(self.buf, self.CLOSE)
+                    if len(self.buf) > keep:
+                        out.append(("think", self.buf[:len(self.buf) - keep]))
+                        self.buf = self.buf[len(self.buf) - keep:] if keep else ""
+                    break
+                if j > 0:
+                    out.append(("think", self.buf[:j]))
+                self.buf = self.buf[j + len(self.CLOSE):]
+                self.in_think = False
+        return [(t, x) for (t, x) in out if x]
+
+    def flush(self) -> list[tuple[str, str]]:
+        rest, self.buf = self.buf, ""
+        tag = "think" if self.in_think else "delta"
+        self.in_think = False
+        return [(tag, rest)] if rest else []
+
+
 class _TextDeltaFilter:
     """流式正文过滤器：把写进正文的 `<tool_call>…</tool_call>` 块挡在显示层之外。
 
@@ -2565,7 +2650,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 conv["messages"] = history + [
                     {"role": "user", "content": message, "images": images},
                     {"role": "assistant", "content": part, "images": list(answer_images),
-                     "media": list(answer_media), "interrupted": True},
+                     "media": list(answer_media), "interrupted": True,
+                     **({"thinking": "".join(think_live).strip()}
+                        if "".join(think_live).strip() else {})},
                 ]
             else:
                 # 一个字都没吐出来：只留用户这条，别挂一条空回复
@@ -2615,6 +2702,8 @@ async def chat_stream(req: Request) -> StreamingResponse:
 
     _watch_task = asyncio.create_task(_watch_disconnect())
 
+    think_live: list[str] = []
+
     def _guarded(iterator):
         """逐块下发；退出时显式关闭上游生成器（正常结束、取消、异常都一样）。"""
         _upstream["it"] = iterator
@@ -2632,6 +2721,22 @@ async def chat_stream(req: Request) -> StreamingResponse:
                     _close()
                 except Exception:  # noqa: BLE001
                     pass
+
+    _think_split = None
+
+    def _with_think(iterator):
+        """在 _guarded 之上再套一层：把思考段从正文里拆成 ('think', 文本)。"""
+        nonlocal _think_split
+        if _think_split is None:
+            _think_split = _ThinkSplitter(lead=bool(active_cfg.get("enable_thinking")))
+        for _kind, _payload in _guarded(iterator):
+            if _kind != "delta":
+                for _tag, _txt in _think_split.flush():
+                    yield _tag, _txt
+                yield _kind, _payload
+                continue
+            for _tag, _txt in _think_split.feed(str(_payload)):
+                yield _tag, _txt
 
     defaults = config["defaults"]
     settings = {**defaults, **override}
@@ -2740,6 +2845,22 @@ async def chat_stream(req: Request) -> StreamingResponse:
     def sse_gen():
         # answer_images / answer_media / live 都提到外层了：断连时由 _watch_disconnect
         # 直接读 live 落盘，写在生成器里那个闭包就被一起取消了，取不到。
+        # ---- P3 计时：请求进入 / 模型加载 / 首字 / 收尾 ----
+        _t0 = time.perf_counter()
+        _t_load = 0.0
+        _t_gen = None      # 真正开始解码的时刻（不含模型加载与提示词组装）
+        _t_first = None    # 第一个可见字到达的时刻
+
+        def _mark_gen() -> None:
+            nonlocal _t_gen, _t_first
+            _t_gen = time.perf_counter()
+            _t_first = None
+
+        def _mark_delta() -> None:
+            nonlocal _t_first
+            if _t_first is None:
+                _t_first = time.perf_counter()
+
         try:
             # 本地离线模式：拦截云端模型调用，不发起任何外网请求
             if _is_local_mode() and (active_cfg.get("provider") or "local").lower() == "openai_compatible":
@@ -2753,7 +2874,9 @@ async def chat_stream(req: Request) -> StreamingResponse:
 
             # 确保模型已加载（预加载未完成时在此阻塞等待）
             if not engine.is_loaded():
+                _tl = time.perf_counter()
                 engine.load(_active_model_cfg())
+                _t_load = time.perf_counter() - _tl
 
             if image_errors:
                 for _warn in image_errors:
@@ -2927,8 +3050,14 @@ async def chat_stream(req: Request) -> StreamingResponse:
                         round_cols: list[str] = []
                         msg: dict[str, Any] = {}
                         _df = _TextDeltaFilter()
-                        for _kind, _payload in _guarded(engine.complete_stream(cur, settings, tool_defs)):
-                            if _kind == "delta":
+                        if _t_gen is None:
+                            _mark_gen()
+                        for _kind, _payload in _with_think(engine.complete_stream(cur, settings, tool_defs)):
+                            if _kind == "think":
+                                think_live.append(_payload)
+                                yield f"data: {json.dumps({'type': 'think', 'text': _payload}, ensure_ascii=False)}\n\n"
+                            elif _kind == "delta":
+                                _mark_delta()
                                 round_cols.append(_payload)
                                 live.append(_payload)
                                 _persist_partial(round_cols)
@@ -3134,8 +3263,14 @@ async def chat_stream(req: Request) -> StreamingResponse:
                         final_cols: list[str] = []
                         final_msg: dict[str, Any] = {}
                         _df = _TextDeltaFilter()
-                        for _kind, _payload in _guarded(engine.complete_stream(cur, settings, [])):
-                            if _kind == "delta":
+                        if _t_gen is None:
+                            _mark_gen()
+                        for _kind, _payload in _with_think(engine.complete_stream(cur, settings, [])):
+                            if _kind == "think":
+                                think_live.append(_payload)
+                                yield f"data: {json.dumps({'type': 'think', 'text': _payload}, ensure_ascii=False)}\n\n"
+                            elif _kind == "delta":
+                                _mark_delta()
                                 final_cols.append(_payload)
                                 live.append(_payload)
                                 _persist_partial(final_cols)
@@ -3165,7 +3300,14 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 if not agent_ok:
                     collected: list[str] = []
                     _df = _TextDeltaFilter()
-                    for delta in _guarded(engine.chat_stream(messages, settings)):
+                    if _t_gen is None:
+                        _mark_gen()
+                    for _tag, delta in _with_think(engine.chat_stream(messages, settings)):
+                        if _tag == "think":
+                            think_live.append(delta)
+                            yield f"data: {json.dumps({'type': 'think', 'text': delta}, ensure_ascii=False)}\n\n"
+                            continue
+                        _mark_delta()
                         collected.append(delta)
                         live.append(delta)
                         _persist_partial(collected)
@@ -3184,7 +3326,14 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 # ---- 普通流式对话 ----
                 collected: list[str] = []
                 _df = _TextDeltaFilter()
-                for delta in _guarded(engine.chat_stream(messages, settings)):
+                if _t_gen is None:
+                    _mark_gen()
+                for _tag, delta in _with_think(engine.chat_stream(messages, settings)):
+                    if _tag == "think":
+                        think_live.append(delta)
+                        yield f"data: {json.dumps({'type': 'think', 'text': delta}, ensure_ascii=False)}\n\n"
+                        continue
+                    _mark_delta()
                     collected.append(delta)
                     live.append(delta)
                     _persist_partial(collected)
@@ -3201,7 +3350,14 @@ async def chat_stream(req: Request) -> StreamingResponse:
             if not answer.strip():
                 retry_cols: list[str] = []
                 _df = _TextDeltaFilter()
-                for delta in _guarded(engine.chat_stream(messages, settings)):
+                if _t_gen is None:
+                    _mark_gen()
+                for _tag, delta in _with_think(engine.chat_stream(messages, settings)):
+                    if _tag == "think":
+                        think_live.append(delta)
+                        yield f"data: {json.dumps({'type': 'think', 'text': delta}, ensure_ascii=False)}\n\n"
+                        continue
+                    _mark_delta()
                     retry_cols.append(delta)
                     live.append(delta)
                     _persist_partial(retry_cols)
@@ -3238,14 +3394,34 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 yield f"data: {json.dumps({'type': 'error', 'error': '模型未生成有效内容，请调整问题后重试。'}, ensure_ascii=False)}\n\n"
                 return
 
+            # ---- P3 速度指标：首字延迟（ttft）与解码速度（tok/s）----
+            # 口径：ttft 从真正开始解码算到第一个字到达，不含模型加载与提示词组装；
+            # tok/s 只用「首字 → 收尾」这段纯解码时间，输出 token 数走本机分词器
+            # 精确计数；云端没有分词器，按字符估算并标 approx，前端显示成「≈」。
+            _t_end = time.perf_counter()
+            _out_tok = engine.estimate_tokens(answer)
+            _decode_s = (_t_end - _t_first) if _t_first else 0.0
+            metrics = {
+                "ttft_ms": int(round((_t_first - _t_gen) * 1000)) if (_t_first and _t_gen) else 0,
+                "total_ms": int(round((_t_end - _t0) * 1000)),
+                "load_ms": int(round(_t_load * 1000)),
+                "out_tokens": _out_tok,
+                "tps": round(_out_tok / _decode_s, 1) if (_decode_s > 0.05 and _out_tok) else 0.0,
+                "cloud": is_cloud,
+                "approx": is_cloud,
+                "model": active_cfg.get("name") or active_cfg.get("model") or "",
+            }
+
             # 落盘本轮
             # 先占住「已保存」：正常答完之后客户端可能立刻断开，断连轮询不该再用
             # 半截内容把这条完整回答盖掉。
             saved_state["done"] = True
             now = time.time()
             history.append({"role": "user", "content": message, "images": images})
+            _think_text = "".join(think_live).strip()
             history.append({"role": "assistant", "content": answer, "images": answer_images,
-                            "media": answer_media})
+                            "media": answer_media, "metrics": metrics,
+                            **({"thinking": _think_text} if _think_text else {})})
             conv["messages"] = history
             conv["updated_at"] = now
             if not conv.get("title") or conv["title"] == "新对话":
@@ -3286,6 +3462,7 @@ async def chat_stream(req: Request) -> StreamingResponse:
             except Exception:
                 mem_cand = None
 
+            yield f"data: {json.dumps({'type': 'speed', **metrics}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'message': {'role': 'assistant', 'content': answer}}, ensure_ascii=False)}\n\n"
             if followups:
                 yield f"data: {json.dumps({'type': 'followups', 'items': followups}, ensure_ascii=False)}\n\n"
