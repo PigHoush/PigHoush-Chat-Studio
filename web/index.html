@@ -101,6 +101,24 @@
   .conv-del:hover{color:var(--err)}
   .conv-export{color:var(--sub);font-size:12px;cursor:pointer;line-height:1}
   .conv-export:hover{color:var(--accent)}
+  /* ---- v0.6.21 界面减负：溢出菜单 + 按需出现的操作 ---- */
+  .pop{position:relative;display:inline-flex}
+  .pop-menu{position:absolute;bottom:calc(100% + 6px);left:0;min-width:126px;display:none;flex-direction:column;gap:2px;padding:5px;background:var(--panel2);border:1px solid var(--border);border-radius: 3px;box-shadow:0 10px 26px rgba(0,0,0,.3);z-index:55}
+  .pop.open .pop-menu{display:flex}
+  .pop-menu .ctl-btn,.pop-menu .icon-btn{width:100%;justify-content:flex-start;height:30px;border:none;background:transparent;padding:0 9px;text-align:left;font-size:12px;border-radius: 3px}
+  .pop-menu .ctl-btn:hover,.pop-menu .icon-btn:hover{background:var(--panel3);color:var(--text)}
+  .pop-down .pop-menu{bottom:auto;top:calc(100% + 6px);left:auto;right:0}
+  .ctx-usage.compact{font-size:10.5px;color:var(--sub);opacity:.85;white-space:nowrap}
+  /* 消息底下的动作：平时不占视觉，悬停/聚焦/展开才出现 */
+  .msg-actions{opacity:0;pointer-events:none;transition:opacity .12s;position:relative}
+  .msg:hover .msg-actions,.msg-actions.open,.msg-actions:focus-within{opacity:1;pointer-events:auto}
+  .msg-more-menu{display:none;position:absolute;right:0;bottom:calc(100% + 4px);flex-direction:column;gap:2px;padding:4px;min-width:122px;background:var(--panel2);border:1px solid var(--border);border-radius: 3px;box-shadow:0 10px 26px rgba(0,0,0,.3);z-index:56}
+  .msg-actions.open .msg-more-menu{display:flex}
+  .msg-more-menu .msg-speak{border:none;background:transparent;text-align:left;padding:4px 8px;white-space:nowrap;width:100%}
+  .msg-more-menu .msg-speak:hover{background:var(--panel3)}
+  /* 左栏：动作浮出时给标题让位，不再压字（实测动作组宽 ~86px，留 94px） */
+  .conv-actions{gap:3px;padding:2px 5px}
+  .conv-item:hover,.conv-item.active{padding-right:94px}
   .conv-search{display:flex;align-items:center;gap:6px;margin:0 0 6px}
   .conv-search input{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--border);border-radius: 3px;color:var(--text);font-size:12px;padding:6px 8px;outline:none}
   .conv-search input:focus{border-color:var(--accent)}
@@ -216,13 +234,39 @@
   .empty{margin:auto;text-align:center;color:var(--sub)}
   .empty h2{font-size:18px;color:var(--text);margin-bottom:8px}
   /* 输入 */
-  .composer{padding:14px 24px 18px;border-top:1px solid var(--border);background:var(--panel)}
+  .composer{position:relative;padding:14px 24px 18px;border-top:1px solid var(--border);background:var(--panel)}
+  /* 上下文用量：顶部细进度条 + 满窗提示条 */
+  #ctxBar{position:absolute;left:0;top:0;height:2px;width:0;background:var(--accent);opacity:.85;transition:width .25s,background .25s}
+  #ctxBar.warn{background:#f59e0b}
+  #ctxBar.full{background:#e35d5d}
+  .ctx-notice{display:none;align-items:center;gap:10px;margin:0 0 8px;padding:7px 10px;font-size:12px;line-height:1.5;
+    color:var(--text);background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.45);border-radius:3px}
+  .ctx-notice.show{display:flex}
+  .ctx-notice .cn-txt{flex:1;min-width:0}
+  .ctx-notice .cn-close{background:none;border:none;color:var(--sub);cursor:pointer;font-size:14px;line-height:1;padding:2px 4px}
+  .ctx-notice .cn-close:hover{color:var(--text)}
+  #toastHost{position:fixed;right:18px;bottom:18px;z-index:9500;display:flex;flex-direction:column;gap:8px;pointer-events:none}
+  .toast-item{max-width:360px;padding:9px 13px;font-size:12.5px;line-height:1.55;color:var(--text);
+    background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:3px;
+    box-shadow:0 8px 24px rgba(0,0,0,.28);opacity:0;transform:translateY(6px);transition:opacity .18s,transform .18s}
+  .toast-item.in{opacity:1;transform:none}
+  .toast-item.err{border-left-color:#e35d5d}
   .image-preview{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
   .image-preview .pv{position:relative}
   .image-preview img{width:84px;height:84px;object-fit:cover;border-radius: 3px;border:1px solid var(--border)}
   .pv-del{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:50%;background:var(--err);color:#fff;border:none;cursor:pointer;font-size:11px;line-height:18px}
   .composer textarea{width:100%;min-height:64px;background:var(--panel2);border:1px solid var(--border);border-radius: 3px;color:var(--text);padding:12px;font-size:14px;resize:vertical;font-family:inherit}
   .composer textarea:focus{outline:none;border-color:var(--accent)}
+  /* 整窗拖放遮罩：拖文件到窗口任意位置都能接住，并提示松手后的去向 */
+  #dropMask{position:fixed;inset:0;z-index:9000;display:none;align-items:center;justify-content:center;
+    background:rgba(10,12,16,.62);backdrop-filter:blur(2px);pointer-events:none}
+  #dropMask.show{display:flex}
+  #dropMask .dm-box{min-width:420px;padding:26px 34px;border:2px dashed var(--accent);border-radius:3px;
+    background:var(--panel);box-shadow:0 12px 40px rgba(0,0,0,.35);text-align:center}
+  #dropMask .dm-title{font-size:15px;color:var(--text);font-weight:600}
+  #dropMask .dm-sub{margin-top:8px;font-size:12px;color:var(--sub)}
+  #dropMask.zone-rag .dm-box{border-color:#4E9BE8}
+  #dropMask.zone-skill .dm-box{border-color:#54b689}
   .composer.drag-over{background:var(--panel2)}
   .composer.drag-over textarea{border-color:var(--accent);border-style:dashed}
   .composer-bar{display:flex;align-items:center;justify-content:space-between;margin-top:10px;gap:10px;flex-wrap:wrap}
@@ -455,6 +499,13 @@
 </style>
 </head>
 <body>
+<div id="toastHost"></div>
+<div id="dropMask" aria-hidden="true">
+  <div class="dm-box">
+    <div class="dm-title" id="dmTitle">松手放入对话</div>
+    <div class="dm-sub" id="dmSub">图片进待发预览，其它文件进「文件」区</div>
+  </div>
+</div>
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
@@ -488,11 +539,16 @@
       <div class="topbar-model">
         <div class="model-status"><span class="dot" id="modelDot"></span><span id="modelStatus">模型加载中…</span><span id="modelFit" class="model-fit"></span></div>
         <select id="modelSelect" class="model-select" title="切换模型"></select>
-        <button class="ctl-btn" id="unloadBtn" title="卸载当前模型，释放显存（下次对话自动重新加载）">⏏ 卸载显存</button>
-        <button class="ctl-btn" id="modelManageBtn" title="新增 / 编辑 / 删除模型档案">⚙ 档案</button>
+        <div class="pop pop-down" id="topMorePop">
+          <button type="button" class="ctl-btn pop-trigger" id="topMoreBtn" title="卸载显存 / 模型档案 / 参数">⚙</button>
+          <div class="pop-menu">
+            <button class="ctl-btn" id="unloadBtn" title="卸载当前模型，释放显存（下次对话自动重新加载）">⏏ 卸载显存</button>
+            <button class="ctl-btn" id="modelManageBtn" title="新增 / 编辑 / 删除模型档案">⚙ 模型档案</button>
+            <button class="ctl-btn" id="settingsBtn" title="采样参数 / 能力开关">参数</button>
+          </div>
+        </div>
       </div>
       <button class="theme-toggle" id="themeToggle" type="button"></button>
-      <button class="icon-btn" id="settingsBtn">参数</button>
     </header>
     <div class="mon-row">
       <div class="sys-monitor">
@@ -530,29 +586,41 @@
     </section>
 
     <div class="composer">
+      <div id="ctxBar"></div>
+      <div class="ctx-notice" id="ctxNotice">
+        <span class="cn-txt" id="ctxNoticeTxt"></span>
+        <button type="button" class="cn-close" id="ctxNoticeClose" title="本轮不再提示">×</button>
+      </div>
       <div class="image-preview" id="imagePreview"></div>
       <div class="quote-bar" id="quoteBar" style="display:none"></div>
       <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行…"></textarea>
       <div class="composer-bar">
         <div class="composer-left">
           <div class="ctl-group">
-            <label class="ctl-btn attach" id="attachWrap">📎 图片<input type="file" id="fileInput" accept="image/*" hidden multiple></label>
-            <label class="ctl-btn attach" title="上传文件到 files 目录；勾选“同时入库”可加入当前知识库">📄 文件<input type="file" id="fileDoc" accept=".txt,.md,.json,.csv,.py,.log,.yaml,.yml,.ini,.html,.js,.ts,.xml,.toml,.docx,.pdf,.xlsx,.pptx" hidden></label>
-          </div>
-          <div class="group-divider"></div>
-          <div class="ctl-group">
-            <button class="ctl-btn" id="translateBtn" title="离线中英互译（走本地模型）">🌐 翻译</button>
-            <button class="ctl-btn" id="summarizeBtn" title="对输入框长文一键摘要 / 要点清单">📝 摘要</button>
-            <button class="ctl-btn" id="memBtn" title="记住用户背景、项目设定与偏好，跨会话生效">🧠 记住</button>
-            <button class="ctl-btn" id="asrBtn" title="语音口述：录音转文字填入输入框（本地 Whisper，离线）">🎤 口述</button><span class="asr-dot" id="asrDot" title="本地 Whisper 状态（灰=未知，绿=就绪，红=模型未就绪）"></span>
-            <span class="ctx-usage" id="ctxUsage" title="本轮实际送进模型的上下文用量；超预算时旧消息会被自动裁掉">上下文 —</span>
+            <div class="pop" id="attachPop">
+              <button type="button" class="ctl-btn pop-trigger" id="attachBtn" title="添加图片或文件">＋ 附件</button>
+              <div class="pop-menu" id="attachMenu">
+                <label class="ctl-btn attach" id="attachWrap">📎 图片<input type="file" id="fileInput" accept="image/*" hidden multiple></label>
+                <label class="ctl-btn attach" title="上传文件到 files 目录；勾选“同时入库”可加入当前知识库">📄 文件<input type="file" id="fileDoc" accept=".txt,.md,.json,.csv,.py,.log,.yaml,.yml,.ini,.html,.js,.ts,.xml,.toml,.docx,.pdf,.xlsx,.pptx" hidden></label>
+              </div>
+            </div>
+            <div class="pop" id="toolPop">
+              <button type="button" class="ctl-btn pop-trigger" id="toolBtn" title="翻译 / 摘要 / 记住 / 口述">工具</button>
+              <div class="pop-menu" id="toolMenu">
+                <button class="ctl-btn" id="translateBtn" title="离线中英互译（走本地模型）">🌐 翻译</button>
+                <button class="ctl-btn" id="summarizeBtn" title="对输入框长文一键摘要 / 要点清单">📝 摘要</button>
+                <button class="ctl-btn" id="memBtn" title="记住用户背景、项目设定与偏好，跨会话生效">🧠 记住</button>
+                <button class="ctl-btn" id="asrBtn" title="语音口述：录音转文字填入输入框（本地 Whisper，离线）">🎤 口述<span class="asr-dot" id="asrDot" title="本地 Whisper 状态（灰=未知，绿=就绪，红=模型未就绪）"></span></button>
+              </div>
+            </div>
           </div>
         </div>
         <div class="composer-right">
+          <span class="ctx-usage compact" id="ctxUsage" title="本轮实际送进模型的上下文用量；超预算时旧消息会被自动裁掉">上下文 —</span>
           <span id="netStatus" class="net-status"></span>
           <div class="net-switch" id="netSwitch" title="在线：允许联网搜索 / 抓取 / 云端模型；本地：应用级离线，不发起任何外网请求">
-            <button type="button" class="net-opt" data-mode="online">🌐 在线</button>
-            <button type="button" class="net-opt" data-mode="local">📴 本地</button>
+            <button type="button" class="net-opt" data-mode="online">在线</button>
+            <button type="button" class="net-opt" data-mode="local">本地</button>
           </div>
         </div>
         <button class="send-btn" id="sendBtn">发送</button>
@@ -590,7 +658,7 @@
         </div>
         <div class="rag-test-out" id="ragTestOut"></div>
       </div>
-      <label class="rag-toggle"><input type="checkbox" id="ragEnabled" checked> 对话启用知识库</label>
+      <label class="rag-toggle"><input type="checkbox" id="ragEnabled"> 对话启用知识库</label>
       <label class="rag-toggle"><input type="checkbox" id="agentTools" checked> Agent 工具调用</label>
       <label class="rag-toggle"><input type="checkbox" id="localOnly"> 本地资料优先（不联网）</label>
       <div class="rag-filter" id="ragFilter"></div>
@@ -1555,20 +1623,24 @@ $('skillNew').onclick=async()=>{
   }catch(e){ alert('创建失败：'+e); }
 };
 $('skillImport').onclick=()=>$('skillFile').click();
-$('skillFile').onchange=async()=>{
-  const f=$('skillFile').files&&$('skillFile').files[0];
-  $('skillFile').value='';
+async function importSkillZip(f){
   if(!f) return;
-  if(!/\.zip$/i.test(f.name)){ alert('请选择 .zip 压缩包'); return; }
-  const btn=$('skillImport'); const old=btn.textContent; btn.textContent='…';
+  if(!/\.zip$/i.test(f.name)){ toast('技能只能导入 .zip 压缩包：把技能文件夹压成 zip 再拖进来','err'); return; }
+  const btn=$('skillImport'); const old=btn?btn.textContent:'';
+  if(btn) btn.textContent='…';
   try{
     const r=await fetch('/api/skills/import?name='+encodeURIComponent(f.name.replace(/\.zip$/i,'')),
       {method:'POST',headers:{'Content-Type':'application/zip'},body:f});
     const d=await r.json();
-    alert(d.message||(d.ok?'导入完成':'导入失败'));
+    toast(d.message||(d.ok?'导入完成':'导入失败'), d.ok?'':'err');
     await loadSkills(true);
-  }catch(e){ alert('导入失败：'+e); }
-  finally{ btn.textContent=old; }
+  }catch(e){ toast('导入失败：'+e,'err'); }
+  finally{ if(btn) btn.textContent=old; }
+}
+$('skillFile').onchange=async()=>{
+  const f=$('skillFile').files&&$('skillFile').files[0];
+  $('skillFile').value='';
+  await importSkillZip(f);
 };
 $('skillOpenDir').onclick=()=>{ alert('技能目录：\n'+(state.skillDir||'（未知）')+'\n\n把技能文件夹放进该目录，然后点侧栏的 ⟳ 重新扫描。'); };
 $('skillCopy').onclick=async()=>{
@@ -1894,13 +1966,13 @@ if($('convSearch')){
 async function openConv(id){
   const r=await fetch('/api/conversations/'+id); const d=await r.json();
   if(!d||d.error)return;
-  state.convId=id; state.messages=d.messages||[]; state.images=[]; state.quoted=null; renderQuoteBar();
+  state.convId=id; state.messages=d.messages||[]; state.images=[]; state.quoted=null; renderQuoteBar(); resetCtxUI();
   renderAll(); loadConversations();
 }
 async function newConv(){
   const r=await fetch('/api/conversations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace_id:state.workspaceId})});
   const d=await r.json();
-  state.convId=d.id; state.messages=[]; state.images=[]; state.quoted=null; renderQuoteBar();
+  state.convId=d.id; state.messages=[]; state.images=[]; state.quoted=null; renderQuoteBar(); resetCtxUI();
   renderAll(); loadConversations();
 }
 async function delConv(id){
@@ -1933,38 +2005,47 @@ function msgNode(m, idx){
 // 消息底下的按钮组：引用 / 朗读 / 导出 / 重生成 / 编辑重发 / 分叉
 function buildActions(m, idx){
   const actions=document.createElement('div'); actions.className='msg-actions';
-  const quote=document.createElement('button');
-  quote.className='msg-speak'; quote.title='引用这条继续追问'; quote.textContent='💬';
+  const mk=(txt,title,cls)=>{
+    const b=document.createElement('button');
+    b.className='msg-speak'+(cls?(' '+cls):'');
+    b.title=title; b.textContent=txt;
+    return b;
+  };
+  // 常用两个留在外面：引用 / 朗读
+  const quote=mk('💬','引用这条继续追问');
   quote.onclick=()=>setQuote(m);
   actions.appendChild(quote);
   if(m.role==='assistant'){
-    const sp=document.createElement('button');
-    sp.className='msg-speak'; sp.title='朗读本条（系统语音，离线）'; sp.textContent='🔊';
+    const sp=mk('🔊','朗读本条（系统语音，离线）');
     sp.onclick=()=>speakText(m.content, sp);
-    const exp=document.createElement('button');
-    exp.className='msg-speak'; exp.title='导出成稿（文档 / 台本 / 分镜表）'; exp.textContent='📄';
-    exp.onclick=(e)=>{ e.stopPropagation(); openDraftMenu(m.content, exp); };
-    actions.append(sp, exp);
+    actions.appendChild(sp);
+  }
+  // 其余收进 ⋯：导出 / 重生成 / 编辑重发 / 分叉
+  const menu=document.createElement('div'); menu.className='msg-more-menu';
+  if(m.role==='assistant'){
+    const exp=mk('📄 导出','导出成稿（文档 / 台本 / 分镜表）');
+    exp.onclick=(e)=>{ e.stopPropagation(); openDraftMenu(m.content, actions.querySelector('.msg-more')); };
+    menu.appendChild(exp);
     if(idx===state.messages.length-1 && !state.sending){
-      const rg=document.createElement('button');
-      rg.className='msg-speak msg-regen'; rg.title='重新生成这一条（丢弃当前回答，按同一提问再答一次）'; rg.textContent='🔄';
+      const rg=mk('🔄 重生成','重新生成这一条（丢弃当前回答，按同一提问再答一次）','msg-regen');
       rg.onclick=()=>regenerate();
-      actions.appendChild(rg);
+      menu.appendChild(rg);
     }
   }else if(idx!==undefined && !state.sending){
-    const ed=document.createElement('button');
-    ed.className='msg-speak'; ed.title='编辑后重发（这条之后的内容会被截断）'; ed.textContent='✏️';
+    const ed=mk('✏️ 编辑重发','编辑后重发（这条之后的内容会被截断）');
     ed.onclick=()=>editAndResend(idx);
-    actions.appendChild(ed);
+    menu.appendChild(ed);
   }
   if(idx!==undefined && !state.sending){
-    const br=document.createElement('button');
-    br.className='msg-speak msg-branch';
-    br.title='从这里分叉：把这之前的内容复制成一条新对话，两条线各走各的（原对话不动）';
-    br.textContent='⑂';
+    const br=mk('⑂ 分叉','从这里分叉：把这之前的内容复制成一条新对话，两条线各走各的（原对话不动）','msg-branch');
     br.onclick=()=>branchConv(idx);
-    actions.appendChild(br);
+    menu.appendChild(br);
   }
+  const more=mk('⋯','更多操作');
+  more.className+=' msg-more';
+  more.onclick=(e)=>{ e.stopPropagation(); actions.classList.toggle('open'); };
+  actions.appendChild(more);
+  actions.appendChild(menu);
   return actions;
 }
 // 一轮生成收尾后把底部按钮按最终状态重排（生成中创建的气泡拿不到编辑/分叉）
@@ -2083,11 +2164,49 @@ function isImageFile(f){
   return false;
 }
 const composerEl=document.querySelector('.composer');
-['dragenter','dragover'].forEach(ev=>composerEl.addEventListener(ev,e=>{e.preventDefault();composerEl.classList.add('drag-over');}));
-composerEl.addEventListener('dragleave',e=>{if(!composerEl.contains(e.relatedTarget))composerEl.classList.remove('drag-over');});
-composerEl.addEventListener('drop',e=>{
-  e.preventDefault();composerEl.classList.remove('drag-over');
+// 拖放接住范围：整窗（原来只认输入框，拖到对话空白处会被浏览器忽略）
+const dropMask=$('dropMask'), dmTitle=$('dmTitle'), dmSub=$('dmSub');
+let dragDepth=0;
+function dropZoneOf(target){
+  if(target && target.closest && target.closest('#ragBox')) return 'rag';
+  if(target && target.closest && target.closest('#skillsBox')) return 'skill';
+  return 'chat';
+}
+function paintDropMask(zone){
+  dropMask.classList.toggle('zone-rag', zone==='rag');
+  dropMask.classList.toggle('zone-skill', zone==='skill');
+  if(zone==='rag'){ dmTitle.textContent='松手放进知识库'; dmSub.textContent='文档会切块入库，下次提问自动检索'; }
+  else if(zone==='skill'){ dmTitle.textContent='松手导入技能'; dmSub.textContent='只接受 .zip（技能文件夹压包即可）'; }
+  else { dmTitle.textContent='松手放入对话'; dmSub.textContent='图片进待发预览，其它文件进「文件」区'; }
+}
+function hasFileDrag(e){
+  const dt=e.dataTransfer; if(!dt) return false;
+  return Array.from(dt.types||[]).indexOf('Files')>=0;
+}
+['dragenter','dragover'].forEach(ev=>document.addEventListener(ev,e=>{
+  if(!hasFileDrag(e)) return;
+  e.preventDefault();                       // 必须阻止，否则浏览器会当导航处理
+  if(ev==='dragover' && e.dataTransfer) e.dataTransfer.dropEffect='copy';
+  if(dragDepth<=0 && ev==='dragenter'){ dragDepth=1; dropMask.classList.add('show'); }
+  paintDropMask(dropZoneOf(e.target));
+  if(composerEl.contains(e.target)) composerEl.classList.add('drag-over');
+}));
+document.addEventListener('dragleave',e=>{
+  if(!hasFileDrag(e)) return;
+  if(!e.relatedTarget){ dragDepth=0; dropMask.classList.remove('show'); composerEl.classList.remove('drag-over'); }
+});
+document.addEventListener('drop',e=>{
+  const zone=dropZoneOf(e.target);
+  if(!hasFileDrag(e)){
+    dragDepth=0; dropMask.classList.remove('show'); composerEl.classList.remove('drag-over');
+    return;
+  }
+  e.preventDefault();
+  dragDepth=0; dropMask.classList.remove('show'); composerEl.classList.remove('drag-over');
   const files=[...(e.dataTransfer.files||[])];
+  if(!files.length) return;
+  if(zone==='rag') return;                   // 知识库有自己的 drop 处理（含文件夹、zip 包）
+  if(zone==='skill'){ files.forEach(f=>importSkillZip(f)); return; }
   files.forEach(f=>{ if(isImageFile(f)) addImageFile(f); else uploadDocFile(f); });
 });
 
@@ -2606,6 +2725,11 @@ function fmtTok(n){
   if(n>=1000) return (n/1000).toFixed(1)+'k';
   return String(n);
 }
+function resetCtxUI(){
+  state.ctxCut=0; state.ctxMuted=false;
+  const bar=$('ctxBar'); if(bar){ bar.style.width='0'; bar.className=''; }
+  const n=$('ctxNotice'); if(n) n.classList.remove('show');
+}
 function paintCtxUsage(u){
   const el=$('ctxUsage'); if(!el) return;
   const used=Number(u.prompt_tokens)||0, ctx=Number(u.n_ctx)||0, keep=Number(u.max_tokens)||0;
@@ -2615,10 +2739,39 @@ function paintCtxUsage(u){
     +(keep?(' · 预留输出 '+fmtTok(keep)):'');
   el.classList.toggle('warn', pct>=0.7 && pct<0.9);
   el.classList.toggle('full', pct>=0.9);
+  // 顶部细进度条：70% 黄，90% 红——比右下角小灰字更容易看见
+  const bar=$('ctxBar');
+  if(bar){
+    bar.style.width=Math.min(100, Math.round(pct*100))+'%';
+    bar.className = pct>=0.9 ? 'full' : (pct>=0.7 ? 'warn' : '');
+  }
+  // 已经开始裁旧消息：在输入框上方给一条可关闭的提示，并把「怎么找回」写在里面
+  if(cut>0){
+    state.ctxCut=cut;
+    const box=$('ctxNotice'), txt=$('ctxNoticeTxt');
+    if(box && txt && !state.ctxMuted){
+      txt.textContent='上下文已满：最早的 '+cut+' 条消息已不再送进模型（界面仍保留原文）。'
+        +'想让它想起来，就在那条消息上点 💬 引用，再提问即可把内容带回来。';
+      box.classList.add('show');
+    }
+  }
   el.title='本轮送进模型的上下文约 '+used+' tokens，模型窗口 '+ctx
     +(cut?('；为放进预算，已从最旧处裁掉 '+cut+' 条消息（存档与界面仍保留原文）'):'')
     +(keep?('；本次回答预留 '+keep+' tokens'):'')
     +(u.cloud?'（云端模型按字符估算，非精确分词）':'');
+}
+
+$('ctxNoticeClose').onclick=()=>{ state.ctxMuted=true; $('ctxNotice').classList.remove('show'); };
+
+// 轻量提示：替代 alert，不打断操作（右下角滑入，自动消失）
+function toast(msg, kind){
+  const host=$('toastHost'); if(!host){ alert(msg); return; }
+  const el=document.createElement('div');
+  el.className='toast-item'+(kind==='err'?' err':'');
+  el.textContent=msg;
+  host.appendChild(el);
+  requestAnimationFrame(()=>el.classList.add('in'));
+  setTimeout(()=>{ el.classList.remove('in'); setTimeout(()=>el.remove(), 220); }, kind==='err'?5200:3200);
 }
 
 // ---------- 发送 ----------
@@ -2754,7 +2907,7 @@ async function refreshHealth(){
   const q=quant.replace(/\.gguf$/i,'');
   const vis=p.vision===undefined?(en.vision?'看图':'纯文字'):(p.vision?'看图':'纯文字');
   const label=p.name||q||en.model||'未知模型';
-  $('modelStatus').textContent=en.loaded?`已加载 · ${label}`:(en.error?('加载失败：'+en.error.slice(0,30)):'模型加载中…');
+  $('modelStatus').textContent=en.loaded?'已加载':(en.error?('加载失败：'+en.error.slice(0,30)):'模型加载中…');
   const tip=[label, prov, vis, q&&p.name?('量化：'+q):'', p.n_ctx?('上下文：'+p.n_ctx):'', p.note||''].filter(Boolean).join('｜');
   $('modelStatus').title=en.loaded?tip:'';
   const fit=p.fit||[];
@@ -2765,13 +2918,12 @@ async function refreshHealth(){
   renderNetSwitch();
   const net=$('netStatus');
   if(net){
-    if(state.netMode==='local'){
-      net.textContent='📴 本地离线'; net.style.color='var(--err)';
-    }else{
-      const offline=d.online===false;
-      net.textContent=offline?'📴 离线':'🌐 在线';
-      net.style.color=offline?'var(--err)':'var(--sub)';
-    }
+    // 模式由右侧开关自身表达；这里只在「在线模式但实际出不去」时才报警，同一件事不说两遍
+    const offline=d.online===false;
+    const showWarn=state.netMode!=='local'&&offline;
+    net.textContent=showWarn?'⚠ 当前离线':'';
+    net.style.color='var(--err)';
+    net.style.display=showWarn?'':'none';
   }
 }
 (function(){
@@ -3186,6 +3338,26 @@ setInterval(refreshHealth,3000);
   var sc=$('skillCount');
   if(sc) new MutationObserver(upd).observe(sc,{childList:true,characterData:true,subtree:true});
   upd();
+})();
+</script>
+<script>
+/* v0.6.21：底栏「＋ 附件 / 工具」与顶栏「⚙」的弹出菜单——点外面或 Esc 收起 */
+(function(){
+  const pops=[...document.querySelectorAll('.pop')];
+  const closeAll=except=>pops.forEach(p=>{ if(p!==except) p.classList.remove('open'); });
+  pops.forEach(p=>{
+    const btn=p.querySelector('.pop-trigger'); if(!btn) return;
+    btn.addEventListener('click',e=>{
+      e.stopPropagation();
+      const willOpen=!p.classList.contains('open');
+      closeAll(p); p.classList.toggle('open',willOpen);
+    });
+  });
+  document.addEventListener('click',e=>{ if(!e.target.closest('.pop')) closeAll(null); });
+  document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeAll(null); },true);
+  document.querySelectorAll('.pop-menu .ctl-btn,.pop-menu .icon-btn').forEach(b=>{
+    b.addEventListener('click',()=>closeAll(null));
+  });
 })();
 </script>
 </body>
