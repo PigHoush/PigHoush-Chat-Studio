@@ -56,7 +56,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.25"
+APP_VERSION = "0.6.26"
 
 # 接入方式三选一：
 #   local            —— 进程内 llama.cpp 直接吃 GGUF
@@ -2729,7 +2729,14 @@ async def chat_stream(req: Request) -> StreamingResponse:
         nonlocal _think_split
         if _think_split is None:
             _think_split = _ThinkSplitter(lead=bool(active_cfg.get("enable_thinking")))
-        for _kind, _payload in _guarded(iterator):
+        for _item in _guarded(iterator):
+            # 两种上游形态都要认：complete_stream 给 ("delta", 文本) 二元组，
+            # chat_stream 直接给字符串。早先按二元组硬解包，纯对话路径（不带工具）
+            # 一开流就报 "not enough values to unpack"，正文一个字都出不来。
+            if isinstance(_item, tuple) and len(_item) == 2:
+                _kind, _payload = _item
+            else:
+                _kind, _payload = "delta", _item
             if _kind != "delta":
                 for _tag, _txt in _think_split.flush():
                     yield _tag, _txt
