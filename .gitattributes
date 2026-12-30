@@ -1,0 +1,20 @@
+# 统一换行口径：仓库内部一律存 LF，Windows 脚本检出成 CRLF。
+* text=auto eol=lf
+
+# Windows 批处理必须 CRLF：LF 行尾会让 cmd 把 if ( ) 块拆错，脚本根本没跑起来
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制，别让 git 做文本转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.zip binary
+*.safetensors binary
+*.mp4 binary
+*.wav binary
+*.mp3 binary
