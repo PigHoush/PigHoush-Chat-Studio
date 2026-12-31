@@ -4132,7 +4132,7 @@ setInterval(refreshHealth,3000);
     if(isNaN(v)){
       btns.forEach(b => b.classList.remove('on'));
       el.classList.remove('oob');
-      read.innerHTML = '这个值还没填。';
+      read.innerHTML = filledOnce ? '这个值还没填。' : '—';
       if(reset) reset.hidden = true;
       return;
     }
@@ -4165,7 +4165,14 @@ setInterval(refreshHealth,3000);
     if(reset) reset.hidden = Math.abs(v - cfg.def) < 1e-9;
   }
 
-  function paintAll(){ names.forEach(paint); }
+  let filledOnce = false;
+  function paintAll(){
+    filledOnce = filledOnce || names.some(n => {
+      const e = $id(n);
+      return e && String(e.value).trim() !== '';
+    });
+    names.forEach(paint);
+  }
 
   function setVal(name, v){
     const el = $id(name);

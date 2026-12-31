@@ -58,7 +58,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.7.1"
+APP_VERSION = "0.7.2"
 
 # 接入方式三选一：
 #   local            —— 进程内 llama.cpp 直接吃 GGUF
@@ -2879,6 +2879,15 @@ async def chat_stream(req: Request) -> StreamingResponse:
     # ---- harness 层：事件流登记 + 运行登记 ----
     # 事件流是旁路，写失败不影响对话；运行登记让「谁在跑」可查、可远程停。
     conv_id_live = conv.get("id")
+    # 顺序要紧：先把截断标记写进流，再写本轮提问。
+    # 反过来的话，推导时「先追加新提问、再按 keep 截断」会把这条提问自己截掉，
+    # 回放/分叉就得到一条没有问题的答案。
+    if _regenerate or _edit_index is not None:
+        # 重新生成 / 编辑重发把历史截短了：只在流里插标记，不回写旧事件
+        session_log.append(conv_id_live, "rewind", {
+            "keep": len(conv.get("messages") or []),
+            "reason": "regenerate" if _regenerate else "edit",
+        })
     session_log.append(conv_id_live, "user", {
         "content": message,
         "images": len(raw_images),
@@ -2886,12 +2895,6 @@ async def chat_stream(req: Request) -> StreamingResponse:
         "edit_index": _edit_index,
         "quoted": bool(quoted),
     })
-    if _regenerate or _edit_index is not None:
-        # 重新生成 / 编辑重发把历史截短了：只在流里插标记，不回写旧事件
-        session_log.append(conv_id_live, "rewind", {
-            "keep": len(conv.get("messages") or []),
-            "reason": "regenerate" if _regenerate else "edit",
-        })
     _run = runs.start(
         conv_id_live,
         model=str(_active_model_cfg().get("name")

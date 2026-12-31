@@ -51,21 +51,46 @@ def _clip(text: Any, limit: int = _MAX_FIELD) -> Any:
     return text
 
 
-def _next_seq(path: Path) -> int:
-    """取最后一条的 seq + 1；空文件从 1 开始。"""
-    try:
-        with path.open("rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            if size == 0:
-                return 1
-            back = min(size, 8192)
+def _last_record(path: Path) -> Optional[dict[str, Any]]:
+    """稳健地取最后一条完整事件。
+
+    只读尾部 8KB 是不够的：单条事件被截到 20000 字，中文一行就能到 60KB，
+    从中间切会解析失败。所以从尾部开始，窗口不够就翻倍往前扩，直到
+    能解析出最后一行，或者整份文件都读进来（那样最后一行必然完整）。
+    """
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size == 0:
+            return None
+        back = 8192
+        while True:
+            back = min(back, size)
             f.seek(size - back)
-            tail = f.read().decode("utf-8", "ignore").strip().splitlines()
-            if not tail:
-                return 1
-            last = json.loads(tail[-1])
-            return int(last.get("seq") or 0) + 1
+            chunk = f.read(back).decode("utf-8", "ignore")
+            # 从尾往前找「能完整解析」的一行：第一条能解析且不是半行的记录
+            lines = chunk.splitlines()
+            for line in reversed(lines):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                return rec
+            if back >= size:
+                return None
+            back = min(back * 4, size)
+
+
+def _next_seq(path: Path) -> int:
+    """取最后一条的 seq + 1；空文件或读不到从 1 开始。"""
+    try:
+        rec = _last_record(path)
+        if not rec:
+            return 1
+        return int(rec.get("seq") or 0) + 1
     except Exception:  # noqa: BLE001
         return 1
 
