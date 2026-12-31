@@ -48,6 +48,8 @@ import asr_store
 import draft_store
 import mcp_client
 import skills_store
+import session_log
+import runs
 
 CONV_DIR = BASE_DIR / "conversations"
 WS_PATH = BASE_DIR / "workspaces.json"
@@ -56,7 +58,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.6.29"
+APP_VERSION = "0.7.0"
 
 # 接入方式三选一：
 #   local            —— 进程内 llama.cpp 直接吃 GGUF
@@ -2369,9 +2371,12 @@ async def create_conversation(req: Request) -> dict[str, Any]:
 
 @app.post("/api/conversations/{conv_id}/branch")
 async def branch_conversation(conv_id: str, req: Request) -> Any:
-    """从指定消息处分叉：复制 0..index（含）为新会话，两边的后续各走各的。
+    """从指定位置分叉：复制此前的内容为新会话，两边的后续各走各的。
 
-    原会话一字不动，新会话带 branch_from / branch_index，便于回溯从哪分出来的。
+    两种切法：
+      index —— 按消息下标切（前端点某条消息上的「分支」）；
+      seq   —— 按事件流序号切（Trajectory 面板点任意一条事件，精确到工具调用中间）。
+    seq 优先：它由事件流重建，能反映重新生成 / 编辑重发造成的截断。
     """
     data = get_conversation(conv_id)
     if not data:
@@ -2381,20 +2386,113 @@ async def branch_conversation(conv_id: str, req: Request) -> Any:
     except Exception:
         body = {}
     msgs = data.get("messages") or []
-    try:
-        idx = int(body.get("index", len(msgs) - 1))
-    except Exception:
-        idx = len(msgs) - 1
-    if not msgs or idx < 0 or idx >= len(msgs):
-        return JSONResponse({"error": "消息位置越界"}, status_code=400)
+    seq = body.get("seq")
+    branch_index = None
+    if seq is not None:
+        try:
+            seq_i = int(seq)
+        except Exception:
+            return JSONResponse({"error": "seq 非法"}, status_code=400)
+        cut = session_log.derive_messages(conv_id, upto_seq=seq_i)
+        if not cut:
+            # 事件流里还没有可用的消息（老会话未产生日志）：回退按消息下标切
+            if not msgs:
+                return JSONResponse({"error": "这个会话还没有内容"}, status_code=400)
+            cut = [dict(m) for m in msgs]
+        base_msgs = cut
+    else:
+        try:
+            idx = int(body.get("index", len(msgs) - 1))
+        except Exception:
+            idx = len(msgs) - 1
+        if not msgs or idx < 0 or idx >= len(msgs):
+            return JSONResponse({"error": "消息位置越界"}, status_code=400)
+        base_msgs = [dict(m) for m in msgs[: idx + 1]]
+        branch_index = idx
     base = (data.get("title") or "新对话").strip() or "新对话"
     child = new_conversation(f"{base} · 分支", data.get("workspace_id"))
-    child["messages"] = [dict(m) for m in msgs[: idx + 1]]
+    child["messages"] = base_msgs
     child["branch_from"] = conv_id
-    child["branch_index"] = idx
+    if branch_index is not None:
+        child["branch_index"] = branch_index
+    if seq is not None:
+        child["branch_seq"] = seq
     child["updated_at"] = time.time()
     save_conversation(child)
+    session_log.append(conv_id, "fork_out", {"to": child["id"], "seq": seq,
+                                             "index": branch_index})
+    session_log.append(child["id"], "fork_in", {"from": conv_id, "seq": seq,
+                                                "messages": len(base_msgs)})
     return child
+
+
+# ---------- 事件流（Trajectory） ----------
+@app.get("/api/conversations/{conv_id}/events")
+def conversation_events(conv_id: str, after: int = 0, limit: int = 2000) -> dict[str, Any]:
+    """按 seq 增量读事件流：Trajectory 面板滚动加载、运行中追更都走它。"""
+    conv = get_conversation(conv_id)
+    if conv is None:
+        return {"error": "会话不存在", "items": [], "stats": {}}
+    items = session_log.read(conv_id, after_seq=int(after or 0), limit=int(limit or 2000))
+    return {"items": items, "stats": session_log.stats(conv_id),
+            "derived_messages": len(session_log.derive_messages(conv_id))}
+
+
+@app.get("/api/conversations/{conv_id}/trajectory")
+def conversation_trajectory(conv_id: str, upto_seq: int = 0) -> dict[str, Any]:
+    """Trajectory 概览：事件构成、工具调用序列、耗时区间、快照与事件流的偏差。
+
+    `upto_seq>0` 时额外返回「截至该步重建出的消息」，供前端把事件流逐步回放进主对话区。
+    """
+    conv = get_conversation(conv_id)
+    if conv is None:
+        return {"error": "会话不存在"}
+    st = session_log.stats(conv_id)
+    derived = session_log.derive_messages(conv_id)
+    snapshot = conv.get("messages") or []
+    out: dict[str, Any] = {
+        "stats": st,
+        "derived_count": len(derived),
+        "snapshot_count": len(snapshot),
+        # 两者不一致说明有截断（重新生成 / 编辑重发）或历史遗留会话未产生日志
+        "in_sync": len(derived) == len(snapshot),
+        "log": session_log._path(conv_id).name,
+    }
+    if int(upto_seq or 0) > 0:
+        cut = session_log.derive_messages(conv_id, upto_seq=int(upto_seq))
+        out["upto_seq"] = int(upto_seq)
+        out["messages"] = cut
+        out["message_count"] = len(cut)
+    return out
+
+
+# ---------- 运行登记（调度层） ----------
+@app.get("/api/agent/runs")
+def agent_runs(active_only: bool = False) -> dict[str, Any]:
+    """当前在跑 / 最近跑完的对话生成。前端拿它显示「谁在跑、跑了多久」。"""
+    return {"items": runs.list_runs(active_only=active_only)}
+
+
+@app.post("/api/agent/runs/{run_id}/cancel")
+def agent_run_cancel(run_id: str) -> dict[str, Any]:
+    """按运行 ID 停止：与前端 abort SSE 连接等价，但可以从任意设备发起。"""
+    ok = runs.cancel(run_id)
+    return {"ok": ok, "run": runs.snapshot(run_id)}
+
+
+@app.get("/api/agent/manifest")
+def agent_manifest() -> dict[str, Any]:
+    """工具插件清单：权限、分类、是否需确认、能否干跑、运行账。"""
+    items = tools.tool_manifest()
+    return {
+        "items": items,
+        "counts": {
+            "total": len(items),
+            "write": sum(1 for i in items if i.get("permission") == "write"),
+            "network": sum(1 for i in items if i.get("permission") == "network"),
+            "confirm": sum(1 for i in items if i.get("needs_confirm")),
+        },
+    }
 
 
 @app.get("/api/conversations")
@@ -2493,6 +2591,8 @@ def delete_conversation(conv_id: str) -> dict[str, Any]:
     p = _conv_path(conv_id)
     if p.exists():
         p.unlink()
+    # 事件流跟着会话一起清：留着既没人读，又白占地方
+    session_log.delete(conv_id)
     return {"ok": True}
 
 
@@ -2775,6 +2875,33 @@ async def chat_stream(req: Request) -> StreamingResponse:
                 if not raw_images:
                     raw_images = _msgs[_idx].get("images") or []
                 conv["messages"] = _msgs[:_idx]
+
+    # ---- harness 层：事件流登记 + 运行登记 ----
+    # 事件流是旁路，写失败不影响对话；运行登记让「谁在跑」可查、可远程停。
+    conv_id_live = conv.get("id")
+    session_log.append(conv_id_live, "user", {
+        "content": message,
+        "images": len(raw_images),
+        "regen": bool(_regenerate),
+        "edit_index": _edit_index,
+        "quoted": bool(quoted),
+    })
+    if _regenerate or _edit_index is not None:
+        # 重新生成 / 编辑重发把历史截短了：只在流里插标记，不回写旧事件
+        session_log.append(conv_id_live, "rewind", {
+            "keep": len(conv.get("messages") or []),
+            "reason": "regenerate" if _regenerate else "edit",
+        })
+    _run = runs.start(
+        conv_id_live,
+        model=str(_active_model_cfg().get("name")
+                  or _active_model_cfg().get("model") or ""),
+        tools=bool(body.get("use_tools", True)),
+        workspace_id=ws_id,
+    )
+    _run_id = _run["run_id"]
+    # 取消开关挂上去：/api/agent/runs/{id}/cancel 与前端 abort 走同一个 Event
+    runs.attach(_run_id, cancel_event)
 
     # 压缩并落盘本次图片（纯文字模型不收图）
     max_edge = int(settings.get("max_image_edge", 1024))
@@ -3234,6 +3361,12 @@ async def chat_stream(req: Request) -> StreamingResponse:
 
                             _append_obs(tool_text)
 
+                            # 事件流：工具结果单独记一条 —— Trajectory 要看到工具到底回了什么，
+                            # 而不是只看到「调用过」。截断由 session_log 统一做。
+                            session_log.append(conv_id_live, "tool_result", {
+                                "tool": tname, "ok": bool(result), "text": tool_text,
+                            })
+
                             # 产物图直接下发给前端渲染，不指望模型把链接转述出来
                             for _u in _extract_image_urls(result):
                                 if _u not in answer_images:
@@ -3490,7 +3623,118 @@ async def chat_stream(req: Request) -> StreamingResponse:
             # 关掉断开轮询：正常结束、报错、被取消都一样
             finished_event.set()
 
-    return StreamingResponse(sse_gen(), media_type="text/event-stream",
+    def _tap(gen):
+        """把下发给前端的事件同时抄一份进事件流。
+
+        正文 / 思考增量按 800 字或 1 秒合并成一条，避免一 token 一行把文件撑爆；
+        其他事件（工具调用、注入、用量、收尾）逐条落，顺序与前端所见一致。
+        这里任何异常都只影响日志，不影响已经下发的内容。
+        """
+        buf: dict[str, list[str]] = {"delta": [], "think": []}
+        state = {"chars": 0, "flush_ts": time.time()}
+
+        def _flush_buf() -> None:
+            for kind in ("delta", "think"):
+                text = "".join(buf[kind])
+                if text:
+                    session_log.append(conv_id_live, kind, {"text": text})
+                    buf[kind].clear()
+            state["flush_ts"] = time.time()
+
+        def _handle(etype: str, payload: dict[str, Any]) -> None:
+            if etype in ("delta", "think"):
+                text = payload.get("text") or ""
+                if not text:
+                    return
+                buf[etype].append(text)
+                if etype == "delta":
+                    state["chars"] += len(text)
+                if (sum(len(x) for x in buf[etype]) >= 800
+                        or (time.time() - state["flush_ts"]) >= 1.0):
+                    _flush_buf()
+                    runs.touch(_run_id, chars=state["chars"])
+                return
+            _flush_buf()
+            if etype == "tool":
+                session_log.append(conv_id_live, "tool_call", {
+                    "tool": payload.get("tool"),
+                    "arguments": payload.get("arguments"),
+                    "confirm": False,
+                })
+            elif etype == "confirm":
+                session_log.append(conv_id_live, "tool_call", {
+                    "tool": payload.get("tool"),
+                    "arguments": payload.get("arguments"),
+                    "confirm": True,
+                    "path": payload.get("path"),
+                    "exists": payload.get("exists"),
+                })
+            elif etype == "size":
+                session_log.append(conv_id_live, "tool_call", {
+                    "tool": payload.get("tool"),
+                    "arguments": {"prompt": payload.get("prompt"),
+                                  "width": payload.get("width"),
+                                  "height": payload.get("height")},
+                    "confirm": "size",
+                })
+            elif etype == "sources":
+                session_log.append(conv_id_live, "inject", {
+                    "kind": "rag",
+                    "query": payload.get("query"),
+                    "sources": [s.get("doc_name") for s in (payload.get("sources") or [])],
+                })
+            elif etype == "usage":
+                session_log.append(conv_id_live, "usage", {
+                    k: payload.get(k) for k in
+                    ("prompt_tokens", "n_ctx", "max_tokens", "dropped", "cloud")
+                })
+            elif etype == "speed":
+                session_log.append(conv_id_live, "metrics", payload)
+            elif etype in ("image", "media"):
+                session_log.append(conv_id_live, "artifact", {
+                    "kind": etype, "items": payload.get("items")})
+            elif etype in ("notice", "warning"):
+                session_log.append(conv_id_live, "notice", {
+                    "kind": etype, "text": payload.get("text")})
+            elif etype == "error":
+                session_log.append(conv_id_live, "error", {"error": payload.get("error")})
+                runs.finish(_run_id, "error", str(payload.get("error") or ""))
+            elif etype == "done":
+                msg = payload.get("message") or {}
+                session_log.append(conv_id_live, "final", {
+                    "content": msg.get("content") or "",
+                    "images": list(answer_images),
+                    "media": list(answer_media),
+                })
+                runs.finish(_run_id, "done")
+            elif etype == "cancelled":
+                session_log.append(conv_id_live, "cancelled", {
+                    "chars": state["chars"],
+                    "partial_chars": len(payload.get("partial") or ""),
+                })
+                runs.finish(_run_id, "cancelled")
+            elif etype in ("followups", "memory"):
+                session_log.append(conv_id_live, "suggestion", {
+                    "kind": etype,
+                    "items": payload.get("items") or payload.get("candidate"),
+                })
+
+        try:
+            for chunk in gen:
+                yield chunk
+                try:
+                    if not isinstance(chunk, str) or not chunk.startswith("data: "):
+                        continue
+                    payload = json.loads(chunk[6:].strip())
+                    _handle(payload.get("type") or "", payload)
+                except Exception:  # noqa: BLE001
+                    continue
+        finally:
+            _flush_buf()
+            # 没收到 done / error / cancelled 就到这里：连接被硬断或进程收尾
+            runs.finish(_run_id, "aborted")
+
+    return StreamingResponse(_tap(sse_gen()), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 

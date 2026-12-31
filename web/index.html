@@ -519,6 +519,75 @@
   .drawer-foot .pkg-btn{width:100%;margin:0}
   .lib-drawer:focus{outline:none}
   @media (max-width:760px){ .lib-drawer{width:92vw} }
+
+  /* ---------- v0.7.0 Trajectory 轨迹面板（右侧抽屉） ---------- */
+  /* 轨迹面板不用滑入位移，直接显隐，避免与 .lib-drawer 的 transform 规则打架 */
+  .trace-panel{position:fixed;top:56px;right:12px;bottom:12px;width:420px;max-width:calc(100vw - 24px);
+    z-index:62;display:none;flex-direction:column;background:var(--panel);
+    border:1px solid var(--border);border-radius:4px;box-shadow:-18px 0 40px rgba(0,0,0,.35);overflow:hidden}
+  .trace-panel.on{display:flex}
+  .trace-stats{display:flex;flex-wrap:wrap;gap:6px;padding:0 14px 10px;border-bottom:1px solid var(--border)}
+  .trace-chip{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border:1px solid var(--border);
+    border-radius:3px;background:var(--panel2);font-size:11.5px;color:var(--sub);white-space:nowrap}
+  .trace-chip b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+  .trace-chip.warn{border-color:#f59e0b66;color:#fbbf24}
+  .trace-chip.ok{border-color:#22c55e55;color:#4ade80}
+  .trace-body{gap:6px;padding-top:10px}
+  .trace-empty{color:var(--sub);font-size:12px;line-height:1.7;padding:10px 2px}
+  .tr-row{display:grid;grid-template-columns:40px 1fr;gap:8px;align-items:start;padding:7px 9px;
+    border:1px solid var(--border);border-radius:3px;background:var(--panel2);cursor:pointer;transition:border-color .12s}
+  .tr-row:hover{border-color:var(--accent)}
+  .tr-row.open{border-color:var(--accent);background:var(--panel3)}
+  .tr-seq{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;color:var(--sub);padding-top:2px;text-align:right}
+  .tr-main{min-width:0}
+  .tr-head{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--sub)}
+  .tr-type{font-weight:700;font-size:10.5px;padding:1px 5px;border-radius:2px;background:var(--panel3);color:var(--text);letter-spacing:.2px}
+  .tr-type.t-user{background:rgba(37,99,235,.18);color:#60a5fa}
+  .tr-type.t-final{background:rgba(16,185,129,.16);color:#34d399}
+  .tr-type.t-tool_call,.tr-type.t-tool_result{background:rgba(234,179,8,.16);color:#fbbf24}
+  .tr-type.t-error{background:rgba(239,68,68,.18);color:#f87171}
+  .tr-type.t-think{background:rgba(139,92,246,.16);color:#a78bfa}
+  .tr-type.t-inject{background:rgba(34,211,238,.14);color:#22d3ee}
+  .tr-type.t-rewind,.tr-type.t-cancelled{background:rgba(148,163,184,.18);color:#cbd5e1}
+  .tr-txt{font-size:12px;color:var(--text);white-space:pre-wrap;word-break:break-word;margin-top:4px;line-height:1.55;
+    display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+  .tr-row.open .tr-txt{display:block;-webkit-line-clamp:unset;max-height:340px;overflow:auto}
+  .tr-meta{font-size:10.5px;color:var(--sub);margin-top:3px;font-variant-numeric:tabular-nums}
+  .tr-fork{border:1px solid var(--border);background:var(--panel2);color:var(--sub);font-family:inherit;
+    font-size:10.5px;padding:2px 6px;border-radius:2px;cursor:pointer}
+  .tr-fork:hover{color:var(--text);border-color:var(--accent)}
+  .tr-foot{display:flex;gap:6px}
+  .tr-foot .pkg-btn{flex:1;margin:0}
+  @media (max-width:760px){ .trace-panel{width:calc(100vw - 24px)} }
+
+  /* ---------- v0.7.1 事件回放条 + 工具清单描述符徽章 ---------- */
+  .replay-bar{display:none;align-items:center;gap:8px;padding:7px 24px;border-bottom:1px solid #f59e0b55;
+    background:linear-gradient(90deg,rgba(245,158,11,.14),rgba(245,158,11,.03));font-size:12px;color:var(--text)}
+  .replay-bar.on{display:flex}
+  .rb-tag{flex:none;font-size:10.5px;font-weight:700;letter-spacing:.4px;color:#fbbf24;border:1px solid #f59e0b66;
+    border-radius:2px;padding:1px 5px;background:rgba(245,158,11,.12)}
+  .rb-text{color:var(--sub);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rb-text b{color:var(--text);font-variant-numeric:tabular-nums}
+  .rb-spacer{flex:1}
+  .rb-btn{font-family:inherit;font-size:11.5px;padding:3px 9px;border:1px solid var(--border);border-radius:3px;
+    background:var(--panel2);color:var(--sub);cursor:pointer;white-space:nowrap}
+  .rb-btn:hover:not(:disabled){border-color:var(--accent);color:var(--text)}
+  .rb-btn:disabled{opacity:.4;cursor:default}
+  .rb-btn.primary{border-color:#f59e0b88;color:#fbbf24}
+  .replay-bar.on ~ .composer{opacity:.55}
+  .cap-item{align-items:center;flex-wrap:wrap;row-gap:2px}
+  /* 设置抽屉只有二百多像素宽：描述另起一整行，别和名称/徽章挤在一条里被裁掉 */
+  .cap-item .cap-desc{flex:1 1 100%;order:9;white-space:normal;overflow:visible;text-overflow:clip;
+    line-height:1.45;font-size:11px;overflow-wrap:anywhere}
+  .cap-badge{flex:none;font-size:10px;padding:1px 5px;border-radius:2px;border:1px solid var(--border);
+    color:var(--sub);font-family:Consolas,monospace;letter-spacing:.2px}
+  .cap-badge.p-read{color:#7dd3fc;border-color:#0284c755;background:rgba(2,132,199,.12)}
+  .cap-badge.p-write{color:#fbbf24;border-color:#d9770655;background:rgba(217,119,6,.12)}
+  .cap-badge.p-network{color:#a78bfa;border-color:#7c3aed55;background:rgba(124,58,237,.12)}
+  .cap-badge.p-exec{color:#f87171;border-color:#dc262655;background:rgba(220,38,38,.12)}
+  .cap-badge.c-mcp{color:#34d399;border-color:#05966955;background:rgba(5,150,105,.12)}
+  .cap-badge.c-confirm{color:#fbbf24;border-color:#d9770655}
+  .cap-stat{flex:none;font-size:10.5px;color:var(--sub);font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body>
@@ -565,6 +634,7 @@
         <button class="ctl-btn" id="unloadBtn" title="卸载当前模型，释放显存（下次对话自动重新加载）">⏏ 卸载显存</button>
         <button class="ctl-btn" id="modelManageBtn" title="新增 / 编辑 / 删除模型档案">模型档案</button>
         <button class="ctl-btn" id="settingsBtn" title="采样参数 / 能力开关">参数</button>
+        <button class="ctl-btn" id="traceBtn" title="轨迹：本轮到底发生了什么——注入、思考、工具调用与结果、指标，可按任意一步分叉">轨迹</button>
       </div>
       <button class="theme-toggle" id="themeToggle" type="button"></button>
     </header>
@@ -593,6 +663,16 @@
           <span class="pill-body"><b>页面文件</b><span id="monSwap" class="pill-val">—</span></span>
         </div>
       </div>
+    </div>
+
+    <div class="replay-bar" id="replayBar" role="status" aria-live="polite">
+      <span class="rb-tag">回放</span>
+      <span class="rb-text" id="replayText">—</span>
+      <span class="rb-spacer"></span>
+      <button class="rb-btn" id="replayPrev" type="button" title="上一个事件步">◀ 上一步</button>
+      <button class="rb-btn" id="replayNext" type="button" title="下一个事件步">下一步 ▶</button>
+      <button class="rb-btn" id="replayLatest" type="button" title="跳到事件流最后一步">跳到最新</button>
+      <button class="rb-btn primary" id="replayExit" type="button" title="退出回放，回到当前对话（Esc）">退出回放</button>
     </div>
 
     <section class="messages" id="messages">
@@ -713,6 +793,20 @@
     </div>
   </aside>
 </div>
+
+<div class="drawer-scrim" id="traceScrim"></div>
+<aside class="trace-panel" id="traceDrawer" role="dialog" aria-modal="true" aria-label="轨迹" tabindex="-1">
+  <div class="drawer-head">
+    <span>轨迹 · Trajectory</span>
+    <button class="drawer-close" id="traceClose" type="button" title="关闭（Esc）">✕</button>
+  </div>
+  <div class="trace-stats" id="traceStats"></div>
+  <div class="drawer-body trace-body" id="traceBody"></div>
+  <div class="drawer-foot tr-foot">
+    <button class="pkg-btn" id="traceReloadBtn" type="button" title="重新读取事件流">⟳ 刷新</button>
+    <button class="pkg-btn" id="traceForkLastBtn" type="button" title="从最后一条事件分叉出一条新会话">⑂ 整段分叉</button>
+  </div>
+</aside>
 
 <div class="settings hidden" id="settingsPanel">
   <div class="settings-head">
@@ -982,6 +1076,9 @@
 <script>
 const $ = id => document.getElementById(id);
 const state = { convId:null, messages:[], images:[], sending:false, ctl:null, defaults:{}, presets:[], templates:[], vision:true, models:[], active:null, workspaceId:null, workspaces:[], docs:[], tagFilter:'', toolKind:'translate', ragCfg:{chunk_size:480, chunk_overlap:64}, netMode:'online', quoted:null, showArchived:false, skills:[], skillCfg:{}, skillDir:'', skillCur:null, skillText:'', skillEditing:false };
+// v0.7.1 事件回放：只读地把事件流按步回放进主对话区，不写会话、不可发送
+// 注意名字不能叫 replay，send() 里已有同名局部变量（表示重新生成）
+const replayMode = { on:false, seq:0, seqs:[], types:{}, saved:null };
 
 // ---------- Markdown ----------
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -1986,12 +2083,14 @@ if($('convSearch')){
 async function openConv(id){
   const r=await fetch('/api/conversations/'+id); const d=await r.json();
   if(!d||d.error)return;
+  replayReset(); // 换会话先退掉上一条会话的回放，避免把旧事件流盖到新会话上
   state.convId=id; state.messages=d.messages||[]; state.images=[]; state.quoted=null; renderQuoteBar(); resetCtxUI();
   renderAll(); loadConversations();
 }
 async function newConv(){
   const r=await fetch('/api/conversations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace_id:state.workspaceId})});
   const d=await r.json();
+  replayReset();
   state.convId=d.id; state.messages=[]; state.images=[]; state.quoted=null; renderQuoteBar(); resetCtxUI();
   renderAll(); loadConversations();
 }
@@ -2027,6 +2126,7 @@ function msgNode(m, idx){
 // 消息底下的按钮组：引用 / 朗读 / 导出 / 重生成 / 编辑重发 / 分叉
 function buildActions(m, idx){
   const actions=document.createElement('div'); actions.className='msg-actions';
+  if(replayMode.on) return actions; // 回放只读：不给出引用/编辑/分叉入口
   const mk=(txt,title,cls)=>{
     const b=document.createElement('button');
     b.className='msg-speak'+(cls?(' '+cls):'');
@@ -2133,6 +2233,87 @@ async function branchConv(idx){
     await openConv(d.id);
   }catch(e){ alert('分叉失败：'+String(e)); }
 }
+
+// ---------- v0.7.1 事件回放：把事件流按步回放进主对话区（只读，不改会话） ----------
+const REPLAY_LABEL={user:'用户输入',delta:'正文增量',think:'思考',final:'回答完成',
+  tool_call:'工具调用',tool_result:'工具结果',inject:'上下文注入',usage:'上下文用量',
+  metrics:'速度指标',notice:'提示',error:'错误',artifact:'产物',suggestion:'追问建议',
+  rewind:'历史截断',cancelled:'手动中断',fork_out:'分支出',fork_in:'分支接入'};
+
+function replayBarEls(){
+  return {bar:$('replayBar'), text:$('replayText'), prev:$('replayPrev'),
+          next:$('replayNext'), latest:$('replayLatest'), exit:$('replayExit')};
+}
+function replayReset(){
+  replayMode.on=false; replayMode.seq=0; replayMode.seqs=[]; replayMode.types={}; replayMode.saved=null;
+  const bar=$('replayBar'); if(bar) bar.classList.remove('on');
+}
+function paintReplayBar(){
+  const els=replayBarEls(); if(!els.bar) return;
+  const i=replayMode.seqs.indexOf(replayMode.seq);
+  const stepTxt = i>=0 ? ('第 '+(i+1)+' / '+replayMode.seqs.length+' 步') : ('第 '+replayMode.seq+' 步');
+  const t=replayMode.types[replayMode.seq]||'';
+  els.bar.classList.add('on');
+  els.text.innerHTML = stepTxt + (t?(' · '+escapeHtml(REPLAY_LABEL[t]||t)):'')
+    + ' · 重建 <b>'+state.messages.length+'</b> 条消息（只读）';
+  els.prev.disabled = !(i>0);
+  els.next.disabled = !(i>=0 && i<replayMode.seqs.length-1);
+  els.latest.disabled = !(replayMode.seqs.length && replayMode.seq!==replayMode.seqs[replayMode.seqs.length-1]);
+}
+async function replayTo(seq){
+  if(state.sending){ alert('等这轮回答结束再回放，避免和生成中的流打架。'); return; }
+  if(!state.convId){ alert('当前还没有落盘会话，事件流为空，无法回放。'); return; }
+  const target=Number(seq)||0;
+  if(!target){ alert('这一步没有序号，无法回放。'); return; }
+  const base='/api/conversations/'+encodeURIComponent(state.convId);
+  try{
+    const [tr,ev]=await Promise.all([
+      fetch(base+'/trajectory?upto_seq='+target).then(r=>r.json()),
+      fetch(base+'/events?after=0&limit=2000').then(r=>r.json()),
+    ]);
+    if(!tr||tr.error){ alert('回放失败：'+((tr&&tr.error)||'读取失败')); return; }
+    const items=(ev&&ev.items)||[];
+    if(items.length){
+      replayMode.seqs=items.map(e=>e.seq);
+      replayMode.types={}; items.forEach(e=>{ replayMode.types[e.seq]=e.type; });
+    }
+    const msgs=(tr.messages||[]).map(m=>({...m}));
+    if(!msgs.length){ alert('第 '+target+' 步之前还没有可回放的消息。'); return; }
+    if(!replayMode.on) replayMode.saved=state.messages.map(m=>({...m}));
+    replayMode.on=true; replayMode.seq=target;
+    state.messages=msgs;
+    renderAll();
+    paintReplayBar();
+  }catch(e){ alert('回放失败：'+String(e)); }
+}
+function replayStep(dir){
+  if(!replayMode.on||!replayMode.seqs.length) return;
+  const i=replayMode.seqs.indexOf(replayMode.seq);
+  const j = dir==='next' ? (i<0?0:i+1) : (i<0?replayMode.seqs.length-1:i-1);
+  if(j<0||j>=replayMode.seqs.length) return;
+  replayTo(replayMode.seqs[j]);
+}
+function replayLatest(){
+  if(!replayMode.seqs.length){ replayTo(replayMode.seq||1); return; }
+  replayTo(replayMode.seqs[replayMode.seqs.length-1]);
+}
+function replayExit(){
+  if(!replayMode.on) return;
+  const saved=replayMode.saved;
+  replayMode.on=false; replayMode.seq=0; replayMode.saved=null;
+  const bar=$('replayBar'); if(bar) bar.classList.remove('on');
+  if(saved){ state.messages=saved; }
+  renderAll();
+}
+(function bindReplayBar(){
+  const els=replayBarEls(); if(!els.bar) return;
+  els.prev.onclick=()=>replayStep('prev');
+  els.next.onclick=()=>replayStep('next');
+  els.latest.onclick=replayLatest;
+  els.exit.onclick=replayExit;
+  document.addEventListener('keydown',e=>{ if(e.key==='Escape'&&replayMode.on){ e.stopPropagation(); replayExit(); } },true);
+})();
+window.chatReplay={ start:replayTo, exit:replayExit, step:replayStep };
 
 // ---------- 引用 / 追问 ----------
 function setQuote(m){
@@ -2609,20 +2790,42 @@ async function runRagTest(){
 }
 
 // ---------- 能力面板：Agent 工具清单 / MCP 状态与重载 ----------
-function capRow(name, desc, on){
+function capRow(name, desc, on, badges, tail){
   return '<div class="cap-item"><span class="cap-dot'+(on?' on':'')+'"></span>'
     +'<span class="cap-name">'+escapeHtml(name||'')+'</span>'
-    +'<span class="cap-desc" title="'+escapeHtml(desc||'')+'">'+escapeHtml(desc||'')+'</span></div>';
+    +(badges||'')
+    +'<span class="cap-desc" title="'+escapeHtml(desc||'')+'">'+escapeHtml(desc||'')+'</span>'
+    +(tail||'')+'</div>';
 }
+function capBadge(txt, cls){
+  return '<span class="cap-badge'+(cls?(' '+cls):'')+'">'+escapeHtml(txt)+'</span>';
+}
+const PERM_LABEL={read:'只读',write:'可写',network:'联网',exec:'执行'};
 async function loadAgentToolsPanel(){
   const line=$('toolCountLine'), box=$('agentToolList');
   if(!line||!box) return;
   try{
-    const r=await fetch('/api/agent/tools'); const d=await r.json();
-    const items=d.items||[];
-    const mcpN=items.filter(t=>String(t.name||'').includes('__')).length;
-    line.textContent='Agent 工具共 '+items.length+' 个'+(mcpN?('（其中 MCP 提供 '+mcpN+' 个）'):'（当前无 MCP 工具）');
-    box.innerHTML=items.map(t=>capRow(t.name, t.description, true)).join('');
+    // v0.7.1：改走插件式清单，工具卡上带权限 / 分类 / 干跑 / 确认 / 调用账
+    const r=await fetch('/api/agent/manifest'); const d=await r.json();
+    const items=d.items||[]; const c=d.counts||{};
+    const mcpN=items.filter(t=>(t.source==='mcp')||String(t.name||'').includes('__')).length;
+    line.innerHTML='Agent 工具共 <b>'+items.length+'</b> 个（内置 '+(items.length-mcpN)+' / MCP '+mcpN+'）'
+      +' · 写权限 <b>'+(c.write||0)+'</b> · 联网 <b>'+(c.network||0)+'</b> · 需确认 <b>'+(c.confirm||0)+'</b>';
+    box.innerHTML=items.map(t=>{
+      const perm=t.permission||'read';
+      const badges=capBadge((PERM_LABEL[perm]||perm)+' · '+perm, 'p-'+perm)
+        +(t.category?capBadge(t.category,''):'')
+        +(t.dry_run?capBadge('干跑',''):'')
+        +(t.needs_confirm?capBadge('需确认','c-confirm'):'')
+        +(t.source==='mcp'?capBadge('MCP','c-mcp'):'');
+      const st=t.stats||{}; const calls=st.calls||0;
+      const tail=calls
+        ? '<span class="cap-stat" title="本次进程内累计调用">'+calls+' 次 · '+(st.avg_ms||0)+'ms'
+            +(st.errors?(' · 失败 '+st.errors):'')+'</span>'
+        : '<span class="cap-stat" title="本次进程启动以来还没被调用过">未调用</span>';
+      const desc=t.summary||((t.params||[]).length?('参数：'+(t.params||[]).join('、')):'');
+      return capRow(t.name, desc, true, badges, tail);
+    }).join('');
   }catch(e){ line.textContent='Agent 工具读取失败：'+String(e); box.innerHTML=''; }
 }
 async function loadMcpPanel(){
@@ -2804,6 +3007,7 @@ function toast(msg, kind){
 // ---------- 发送 ----------
 async function send(opts){
   opts=opts||{};
+  if(replayMode.on){ alert('正在回放历史事件，先点「退出回放」再发送，避免把回放内容当成当前上下文。'); return; }
   const replay=(opts.regen===true)||(opts.editIndex!==undefined);
   const text=(opts.text!==undefined?String(opts.text):$('input').value).trim();
   const pendingImages=(opts.images!==undefined?[...opts.images]:[...state.images]);
@@ -3460,6 +3664,214 @@ setInterval(refreshHealth,3000);
   document.querySelectorAll('.pop-menu .ctl-btn,.pop-menu .icon-btn').forEach(b=>{
     b.addEventListener('click',()=>closeAll(null));
   });
+})();
+</script>
+<script>
+/* v0.7.0 轨迹面板：把本轮的事件流按发生顺序摊开，可看注入 / 工具 / 指标，可按任意一步分叉 */
+(function(){
+  const $id = id => document.getElementById(id);
+  const drawer = $id('traceDrawer'), scrim = $id('traceScrim'), body = $id('traceBody'),
+        statsBox = $id('traceStats');
+  if(!drawer || !body) return;
+
+  const LABEL = {user:'用户输入',delta:'正文增量',think:'思考',final:'回答完成',
+    tool_call:'工具调用',tool_result:'工具结果',inject:'上下文注入',usage:'上下文用量',
+    metrics:'速度指标',notice:'提示',error:'错误',artifact:'产物',suggestion:'追问建议',
+    rewind:'历史截断',cancelled:'手动中断',fork_out:'分支出',fork_in:'分支接入'};
+
+  let lastSeq = 0, timer = null, isOpen = false, derivedCount = 0;
+
+  const esc = s => String(s == null ? '' : s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+  function hhmmss(ts){
+    if(!ts) return '';
+    const d = new Date(ts * 1000);
+    const p = n => String(n).padStart(2,'0');
+    return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+  }
+
+  function textOf(ev){
+    const d = ev.data || {};
+    switch(ev.type){
+      case 'user': return (d.content || '') + (d.images ? `（${d.images} 张图）` : '');
+      case 'delta': case 'think': return d.text || '';
+      case 'final': return d.content || '';
+      case 'tool_call': return (d.tool || '?') + (d.confirm ? '（需确认）' : '') + '\n' + JSON.stringify(d.arguments || {});
+      case 'tool_result': return (d.ok ? '成功' : '失败') + ' · ' + (d.text || '');
+      case 'inject': return (d.kind === 'rag' ? '知识库' : d.kind) + '：' + (d.sources || []).join('、')
+        + (d.query ? '\n查询：' + d.query : '');
+      case 'usage': return `提示词 ${d.prompt_tokens || 0} tok / 窗口 ${d.n_ctx || 0}`
+        + (d.dropped ? ` · 裁掉 ${d.dropped} 条旧消息` : '') + (d.cloud ? ' · 云端' : ' · 本地');
+      case 'metrics': return `首字 ${d.ttft_ms || 0} ms · ${d.tps || 0} tok/s · 共 ${d.out_tokens || 0} tok`;
+      case 'notice': return d.text || '';
+      case 'error': return d.error || '';
+      case 'artifact': return (d.items || []).length + ' 项 · ' + (d.kind || '');
+      case 'suggestion': return JSON.stringify(d.items || d.candidate || {}).slice(0, 300);
+      case 'rewind': return `回退到 ${d.keep} 条消息（${d.reason === 'edit' ? '编辑重发' : '重新生成'}）`;
+      case 'cancelled': return `已生成 ${d.chars || 0} 字后停止`;
+      case 'fork_out': return `分出到会话 ${d.to || ''}`;
+      case 'fork_in': return `来自会话 ${d.from || ''} · ${d.messages || 0} 条消息`;
+      default: return JSON.stringify(d).slice(0, 300);
+    }
+  }
+
+  function metaOf(ev){
+    const bits = [hhmmss(ev.ts)];
+    if(ev.type === 'tool_call') bits.push('第 ' + ev.seq + ' 步');
+    return bits.join(' · ');
+  }
+
+  function addRow(ev){
+    const row = document.createElement('div');
+    row.className = 'tr-row';
+    row.dataset.seq = ev.seq;
+    const type = ev.type || '?';
+    row.innerHTML =
+      '<div class="tr-seq">' + ev.seq + '</div>' +
+      '<div class="tr-main">' +
+        '<div class="tr-head">' +
+          '<span class="tr-type t-' + esc(type) + '">' + esc(LABEL[type] || type) + '</span>' +
+          '<span>' + esc(metaOf(ev)) + '</span>' +
+          '<button class="tr-fork" type="button" title="从这一步分叉出新会话">⑂ 分叉</button>' +
+          '<button class="tr-fork tr-play" type="button" title="把事件流回放到这一步，显示在主对话区（只读，不改会话）">▶ 回放</button>' +
+        '</div>' +
+        '<div class="tr-txt">' + esc(textOf(ev)) + '</div>' +
+      '</div>';
+    row.addEventListener('click', e => {
+      if(e.target.closest('.tr-fork')) return;
+      row.classList.toggle('open');
+    });
+    row.querySelector('.tr-fork').addEventListener('click', e => {
+      e.stopPropagation();
+      forkAt(ev.seq);
+    });
+    const playBtn = row.querySelector('.tr-play');
+    if(playBtn) playBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      if(window.chatReplay && window.chatReplay.start) window.chatReplay.start(ev.seq);
+    });
+    body.appendChild(row);
+  }
+
+  function renderStats(stats, derived){
+    statsBox.innerHTML = '';
+    if(!stats || !stats.event_count){
+      statsBox.innerHTML = '<span class="trace-chip">还没有事件：先发一条消息，事件流就从这轮开始记</span>';
+      return;
+    }
+    const c = stats.counts || {};
+    const snapshot = (state.messages || []).length;
+    const chips = [
+      ['事件', stats.event_count],
+      ['回答', c.final || 0],
+      ['工具', (stats.tools || []).length],
+      ['注入', c.inject || 0],
+    ];
+    chips.forEach(([k, v]) => {
+      const el = document.createElement('span');
+      el.className = 'trace-chip';
+      el.innerHTML = k + ' <b>' + v + '</b>';
+      statsBox.appendChild(el);
+    });
+    const span = (stats.first_ts && stats.last_ts) ? Math.max(0, Math.round(stats.last_ts - stats.first_ts)) : 0;
+    if(span){
+      const el = document.createElement('span');
+      el.className = 'trace-chip';
+      el.innerHTML = '跨度 <b>' + span + 's</b>';
+      statsBox.appendChild(el);
+    }
+    // 快照条数 vs 事件重建条数：不一致说明历史被截断过（重新生成 / 编辑重发）
+    const sync = document.createElement('span');
+    const ok = derived === snapshot;
+    sync.className = 'trace-chip ' + (ok ? 'ok' : 'warn');
+    sync.innerHTML = ok
+      ? '重建一致 <b>' + derived + '</b>'
+      : '重建 <b>' + derived + '</b> / 快照 <b>' + snapshot + '</b>';
+    sync.title = ok ? '事件流重建出的消息条数与当前会话一致'
+                    : '事件流重建出的条数与会话快照不同：通常是重新生成 / 编辑重发留下的截断';
+    statsBox.appendChild(sync);
+  }
+
+  async function loadTrace(reset){
+    if(!state.convId){
+      body.innerHTML = '<div class="trace-empty">当前还没有落盘会话。<br>发一条消息之后，这里会按顺序显示：你说了什么、模型想了什么、调了哪些工具、工具回了什么、以及速度与上下文用量。</div>';
+      statsBox.innerHTML = '';
+      return;
+    }
+    if(reset){ lastSeq = 0; body.innerHTML = ''; }
+    try{
+      const r = await fetch('/api/conversations/' + encodeURIComponent(state.convId) +
+                            '/events?after=' + lastSeq + '&limit=2000');
+      const d = await r.json();
+      if(d.error){ body.innerHTML = '<div class="trace-empty">' + esc(d.error) + '</div>'; return; }
+      const items = d.items || [];
+      if(!items.length && !body.children.length){
+        body.innerHTML = '<div class="trace-empty">这个会话还没有事件流（v0.7.0 之前产生的会话不会补记）。<br>新发一条消息即可开始记录。</div>';
+      }
+      items.forEach(ev => {
+        lastSeq = Math.max(lastSeq, ev.seq || 0);
+        addRow(ev);
+      });
+      derivedCount = d.derived_messages || 0;
+      renderStats(d.stats, derivedCount);
+      if(items.length) body.scrollTop = body.scrollHeight;
+    }catch(e){
+      body.innerHTML = '<div class="trace-empty">读取事件流失败：' + esc(String(e)) + '</div>';
+    }
+  }
+
+  async function forkAt(seq){
+    if(!state.convId) return;
+    if(state.sending){ alert('等这轮回答结束再分叉，避免把半截内容带过去。'); return; }
+    if(!confirm('从第 ' + seq + ' 步分叉？\n\n会把这一步之前的全部内容复制成一条新对话（标题加「· 分支」），当前对话保持不变。')) return;
+    try{
+      const r = await fetch('/api/conversations/' + encodeURIComponent(state.convId) + '/branch', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({seq: seq})
+      });
+      const d = await r.json();
+      if(!r.ok || d.error){ alert('分叉失败：' + (d.error || r.status)); return; }
+      if(typeof loadConversations === 'function') await loadConversations();
+      if(typeof openConv === 'function') await openConv(d.id);
+      closeTrace();
+    }catch(e){ alert('分叉失败：' + String(e)); }
+  }
+
+  function openTrace(){
+    if(isOpen) return;
+    isOpen = true;
+    drawer.classList.add('on');
+    scrim.classList.add('on');
+    drawer.setAttribute('aria-hidden', 'false');
+    loadTrace(true);
+    clearInterval(timer);
+    // 生成中每 2 秒追更一次，跑完继续低频跟一下就停
+    timer = setInterval(() => {
+      if(!isOpen) return;
+      loadTrace(false);
+    }, 2000);
+  }
+
+  function closeTrace(){
+    isOpen = false;
+    drawer.classList.remove('on');
+    scrim.classList.remove('on');
+    drawer.setAttribute('aria-hidden', 'true');
+    clearInterval(timer);
+  }
+
+  $id('traceBtn') && $id('traceBtn').addEventListener('click', openTrace);
+  $id('traceClose') && $id('traceClose').addEventListener('click', closeTrace);
+  scrim && scrim.addEventListener('click', closeTrace);
+  $id('traceReloadBtn') && $id('traceReloadBtn').addEventListener('click', () => loadTrace(true));
+  $id('traceForkLastBtn') && $id('traceForkLastBtn').addEventListener('click', () => {
+    if(!lastSeq){ alert('还没有事件可分叉。'); return; }
+    forkAt(lastSeq);
+  });
+  document.addEventListener('keydown', e => { if(e.key === 'Escape' && isOpen) closeTrace(); }, true);
+  window.openTrace = openTrace;
+  window.closeTrace = closeTrace;
 })();
 </script>
 </body>

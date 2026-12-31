@@ -1,11 +1,19 @@
 # -*- coding: utf-8 -*-
 """PigHoush Chat Studio —— Agent 工具注册表与执行分发。
 
-- 内置工具：知识库检索（search_knowledge）。
+- 内置工具：知识库检索、联网搜索、受限目录文件读写、技能加载。
 - 预留 MCP 扩展点：外部 MCP server 提供的工具可经 register_mcp_tool 挂载，
   执行入口与内置工具统一走 execute_tool。
 - 工具定义采用 OpenAI function calling 结构，便于后续对接支持 tools 参数的模型。
+
+注册表分两层：
+  definition —— 纯 OpenAI function schema（name/description/parameters），发给模型用；
+  manifest   —— 插件式描述符（权限、分类、是否需确认、能否干跑、能否撤销、来源），
+                给前端、权限门和调度层用，不混进模型提示。
+执行侧统一记账（调用次数 / 失败次数 / 平均耗时 / 最近调用），Trajectory 与
+工具面板都读这份账。
 """
+import time
 from typing import Any, Callable, Optional
 
 import rag_store
@@ -13,10 +21,17 @@ import web_search
 import file_tools
 import skills_store
 
-# name -> {"definition": dict, "handler": Callable}
+# name -> {"definition": dict, "manifest": dict, "handler": Callable, "stats": dict}
 _REGISTRY: dict[str, dict] = {}
 # MCP 外部工具预留区
 _MCP_TOOLS: dict[str, dict] = {}
+
+# 权限档：read 只读 / write 落盘 / network 出网 / exec 起子进程
+PERMISSIONS = ("read", "write", "network", "exec")
+
+
+def _new_stats() -> dict[str, Any]:
+    return {"calls": 0, "errors": 0, "total_ms": 0.0, "last_ts": None, "last_ok": None}
 
 
 def register_tool(
@@ -25,7 +40,14 @@ def register_tool(
     parameters: dict[str, Any],
     handler: Callable[..., Any],
     needs_confirm: bool = False,
+    *,
+    permission: str = "read",
+    category: str = "local",
+    dry_run: bool = False,
+    undo: bool = False,
+    source: str = "builtin",
 ) -> None:
+    """注册内置工具。definition 只放模型该看的东西，其余进 manifest。"""
     _REGISTRY[name] = {
         "definition": {
             "name": name,
@@ -33,13 +55,80 @@ def register_tool(
             "parameters": parameters,
             "needs_confirm": needs_confirm,
         },
+        "manifest": {
+            "name": name,
+            "summary": (description or "").split("；")[0][:80],
+            "permission": permission if permission in PERMISSIONS else "read",
+            "category": category,
+            "needs_confirm": bool(needs_confirm),
+            "dry_run": bool(dry_run),
+            "undo": bool(undo),
+            "source": source,
+            "params": sorted((parameters or {}).get("properties", {}).keys()),
+        },
         "handler": handler,
+        "stats": _new_stats(),
     }
 
 
-def register_mcp_tool(name: str, definition: dict[str, Any], handler: Callable) -> None:
+def register_mcp_tool(name: str, definition: dict[str, Any], handler: Callable,
+                      *, permission: str = "network", category: str = "mcp") -> None:
     """MCP 扩展点：挂载外部 MCP server 提供的工具。"""
-    _MCP_TOOLS[name] = {"definition": definition, "handler": handler}
+    _MCP_TOOLS[name] = {
+        "definition": definition,
+        "manifest": {
+            "name": name,
+            "summary": ((definition or {}).get("description") or "")[:80],
+            "permission": permission,
+            "category": category,
+            "needs_confirm": bool((definition or {}).get("needs_confirm")),
+            "dry_run": False,
+            "undo": False,
+            "source": "mcp",
+            "params": sorted(((definition or {}).get("parameters") or {})
+                             .get("properties", {}).keys()),
+        },
+        "handler": handler,
+        "stats": _new_stats(),
+    }
+
+
+def tool_manifest() -> list[dict[str, Any]]:
+    """全量插件式描述符 + 运行账，供工具面板与 Trajectory 使用。"""
+    out = []
+    for name, rec in list(_REGISTRY.items()) + list(_MCP_TOOLS.items()):
+        m = dict(rec.get("manifest") or {})
+        st = rec.get("stats") or {}
+        calls = int(st.get("calls") or 0)
+        m["stats"] = {
+            "calls": calls,
+            "errors": int(st.get("errors") or 0),
+            "avg_ms": round(float(st.get("total_ms") or 0) / calls, 1) if calls else 0.0,
+            "last_ts": st.get("last_ts"),
+            "last_ok": st.get("last_ok"),
+        }
+        out.append(m)
+    out.sort(key=lambda x: (x.get("source") != "builtin", x["name"]))
+    return out
+
+
+def describe(name: str) -> Optional[dict[str, Any]]:
+    rec = _REGISTRY.get(name) or _MCP_TOOLS.get(name)
+    if not rec:
+        return None
+    m = dict(rec.get("manifest") or {})
+    m["stats"] = rec.get("stats") or {}
+    return m
+
+
+def needs_confirm(name: str) -> bool:
+    rec = _REGISTRY.get(name) or _MCP_TOOLS.get(name)
+    return bool((rec or {}).get("manifest", {}).get("needs_confirm"))
+
+
+def permission_of(name: str) -> str:
+    rec = _REGISTRY.get(name) or _MCP_TOOLS.get(name)
+    return ((rec or {}).get("manifest", {}) or {}).get("permission", "read")
 
 
 def clear_mcp_tools() -> None:
@@ -64,11 +153,26 @@ def execute_tool(
     workspace_id: Optional[str] = None,
     confirmed: bool = False,
 ) -> Any:
-    if name in _REGISTRY:
-        return _REGISTRY[name]["handler"](arguments or {}, workspace_id, confirmed)
-    if name in _MCP_TOOLS:
-        return _MCP_TOOLS[name]["handler"](arguments or {}, workspace_id, confirmed)
-    raise KeyError(f"未知工具: {name}")
+    """统一执行入口：跑 handler 并记账（次数 / 失败 / 耗时 / 最近调用）。"""
+    rec = _REGISTRY.get(name) or _MCP_TOOLS.get(name)
+    if rec is None:
+        raise KeyError(f"未知工具: {name}")
+    st = rec.setdefault("stats", _new_stats())
+    t0 = time.perf_counter()
+    try:
+        out = rec["handler"](arguments or {}, workspace_id, confirmed)
+    except Exception:
+        st["calls"] += 1
+        st["errors"] += 1
+        st["total_ms"] = float(st.get("total_ms") or 0) + (time.perf_counter() - t0) * 1000
+        st["last_ts"] = time.time()
+        st["last_ok"] = False
+        raise
+    st["calls"] += 1
+    st["total_ms"] = float(st.get("total_ms") or 0) + (time.perf_counter() - t0) * 1000
+    st["last_ts"] = time.time()
+    st["last_ok"] = True
+    return out
 
 
 # ---------- 内置工具：知识库检索 ----------
@@ -94,6 +198,7 @@ register_tool(
         "required": ["query"],
     },
     _search_knowledge,
+    permission="read", category="knowledge",
 )
 
 
@@ -117,6 +222,7 @@ register_tool(
         "required": ["query"],
     },
     _web_search,
+    permission="network", category="web",
 )
 
 
@@ -144,6 +250,7 @@ register_tool(
     },
     _list_files,
     False,
+    permission="read", category="files",
 )
 
 register_tool(
@@ -158,6 +265,7 @@ register_tool(
     },
     _read_file,
     False,
+    permission="read", category="files",
 )
 
 register_tool(
@@ -173,6 +281,7 @@ register_tool(
     },
     _write_file,
     True,
+    permission="write", category="files", dry_run=True,
 )
 
 
@@ -197,6 +306,7 @@ register_tool(
     {"type": "object", "properties": {}},
     _list_skills,
     False,
+    permission="read", category="skills",
 )
 
 register_tool(
@@ -212,4 +322,5 @@ register_tool(
     },
     _load_skill,
     False,
+    permission="read", category="skills",
 )
