@@ -19,6 +19,7 @@
     --text:#2F4356; --sub:#64788C; --border:#D6E7F4; --accent:#4E9BE8;
     --user:#E3EFFA; --assistant:#F7FBFE; --ok:#3DBB86; --warn:#F2A516; --err:#EF4F6C;
   }
+  html.theme-switching *,html.theme-switching *::before,html.theme-switching *::after{transition:none !important}
   html[data-theme="light"] .code{background:#EFF6FC;border-color:#D6E7F4}
   html[data-theme="light"] .mon-item{background:#EFF6FC}
   .theme-toggle{padding:6px 12px;border:1px solid var(--border);border-radius: 3px;background:var(--panel3);color:var(--sub);font-family:inherit;font-size:11.5px;white-space:nowrap;cursor:pointer}
@@ -330,6 +331,33 @@
   .row{display:flex;gap:10px}
   .row .field{flex:1}
   .hint{font-size:11px;color:var(--sub);opacity:.85;margin-top:4px;line-height:1.4}
+  /* 数字参数：值 + 三档语义尺 + 人话读数 */
+  .nfield{margin-bottom:14px}
+  .nhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:6px}
+  .nlabel{font-size:12px;color:var(--sub)}
+  .ndef{font-size:10.5px;color:var(--sub);opacity:.75;white-space:nowrap;font-variant-numeric:tabular-nums}
+  .ndef .nreset{font-style:normal;color:var(--accent);cursor:pointer;margin-left:5px;opacity:.9}
+  .ndef .nreset:hover{opacity:1}
+  .ndef .nreset[hidden]{display:none}
+  .nbody{display:flex;align-items:stretch;gap:8px}
+  .nbody input{width:76px;flex:0 0 76px;background:var(--panel2);border:1px solid var(--border);border-radius:3px;color:var(--text);padding:5px 7px;font-size:12.5px;font-family:inherit;text-align:right;font-variant-numeric:tabular-nums}
+  .nbody input:focus{outline:none;border-color:var(--accent)}
+  .nbody input.oob{border-color:var(--warn);color:var(--warn)}
+  .nbody input[disabled]{opacity:.45}
+  .steps{flex:1 1 auto;min-width:0;display:flex;border:1px solid var(--border);border-radius:3px;overflow:hidden;background:var(--panel2)}
+  .steps .st{flex:1 1 0;min-width:0;padding:3px 2px 4px;border:0;border-right:1px solid var(--border);background:transparent;color:inherit;font-family:inherit;cursor:pointer;text-align:center}
+  .steps .st:last-child{border-right:0}
+  .steps .st b{display:block;font-size:10.5px;font-weight:500;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .steps .st s{display:block;margin-top:1px;font-size:9.5px;text-decoration:none;color:var(--sub);opacity:.7;font-variant-numeric:tabular-nums}
+  .steps .st:hover b{color:var(--text)}
+  .steps .st.on{background:rgba(78,155,232,.16);box-shadow:inset 0 2px 0 var(--accent)}
+  .steps .st.on b,.steps .st.on s{color:var(--accent);opacity:1;font-weight:600}
+  .steps[disabled]{opacity:.5}
+  .nread{font-size:11px;color:var(--sub);opacity:.9;line-height:1.5;margin-top:5px;overflow-wrap:anywhere}
+  .nread em{font-style:normal;color:var(--text);font-variant-numeric:tabular-nums}
+  .nread .nwarn{color:var(--warn);margin-left:4px}
+  .nread .nrec{opacity:.8}
+  html[data-theme="light"] .steps .st.on{background:rgba(78,155,232,.14)}
   /* 离线工具：翻译 / 摘要 / 模板 / 打包 */
   .tool-btn{flex:none;height:34px;padding:0 11px;border:1px solid var(--border);border-radius: 3px;background:var(--panel3);color:var(--sub);cursor:pointer;font-size:11.5px;font-family:inherit;white-space:nowrap}
   .tool-btn:hover{color:var(--text)}
@@ -838,34 +866,141 @@
     </select>
     <div class="hint">选一档自动填入下方参数；手动修改后回到“自定义”。</div>
   </div>
-  <div class="row">
-    <div class="field"><label>温度</label><input type="number" id="temperature" step="0.05" min="0" max="2"><div class="hint">随机性：越低越稳，越高越发散（0.3–0.9）</div></div>
-    <div class="field"><label>Top P</label><input type="number" id="top_p" step="0.01" min="0" max="1"><div class="hint">核采样范围：越小越保守，1.0 不限制</div></div>
-  </div>
-  <div class="row">
-    <div class="field"><label>Top K</label><input type="number" id="top_k" step="1" min="0"><div class="hint">候选词数量：越小越集中稳妥，0 不限</div></div>
-    <div class="field"><label>最大生成 Token</label><input type="number" id="max_tokens" step="64" min="64"><div class="hint">单次回答字数上限，太大占显存</div></div>
-  </div>
-  <div class="row">
-    <div class="field"><label>历史轮数</label><input type="number" id="max_rounds" step="1" min="1"><div class="hint">带入上下文的最近问答轮数，越多越吃显存</div></div>
-    <div class="field"><label>重复惩罚</label><input type="number" id="repeat_penalty" step="0.05" min="0.5"><div class="hint">抑制重复啰嗦，越高越不易车轱辘话</div></div>
-  </div>
-  <div class="row">
-    <div class="field"><label>Seed 模式</label>
-      <select id="seed_mode"><option value="randomize">随机</option><option value="fixed">固定</option></select>
-      <div class="hint">固定后同样输入可复现同样输出</div>
+  <div class="nfield" data-param="temperature">
+    <div class="nhead"><span class="nlabel">温度</span><span class="ndef">默认 0.70<i class="nreset" title="恢复默认值">↺</i></span></div>
+    <div class="nbody">
+      <input type="number" id="temperature" step="0.05" min="0" max="2">
+      <div class="steps" role="group" aria-label="温度档位">
+        <button type="button" class="st" data-v="0.3"><b>稳健</b><s>0.3</s></button>
+        <button type="button" class="st" data-v="0.7"><b>均衡</b><s>0.7</s></button>
+        <button type="button" class="st" data-v="1.2"><b>发散</b><s>1.2</s></button>
+      </div>
     </div>
-    <div class="field"><label>固定 Seed</label><input type="number" id="seed" step="1"><div class="hint">固定模式下的随机种子号</div></div>
+    <div class="nread"></div>
+  </div>
+  <div class="nfield" data-param="top_p">
+    <div class="nhead"><span class="nlabel">Top P（核采样）</span><span class="ndef">默认 0.90<i class="nreset" title="恢复默认值">↺</i></span></div>
+    <div class="nbody">
+      <input type="number" id="top_p" step="0.01" min="0" max="1">
+      <div class="steps" role="group" aria-label="Top P 档位">
+        <button type="button" class="st" data-v="0.8"><b>收紧</b><s>0.8</s></button>
+        <button type="button" class="st" data-v="0.9"><b>常规</b><s>0.9</s></button>
+        <button type="button" class="st" data-v="1"><b>不限</b><s>1.0</s></button>
+      </div>
+    </div>
+    <div class="nread"></div>
+  </div>
+  <div class="nfield" data-param="top_k">
+    <div class="nhead"><span class="nlabel">Top K（候选词数）</span><span class="ndef">默认 20<i class="nreset" title="恢复默认值">↺</i></span></div>
+    <div class="nbody">
+      <input type="number" id="top_k" step="1" min="0">
+      <div class="steps" role="group" aria-label="Top K 档位">
+        <button type="button" class="st" data-v="10"><b>精准</b><s>10</s></button>
+        <button type="button" class="st" data-v="20"><b>常规</b><s>20</s></button>
+        <button type="button" class="st" data-v="40"><b>放开</b><s>40</s></button>
+      </div>
+    </div>
+    <div class="nread"></div>
+  </div>
+  <div class="nfield" data-param="max_tokens">
+    <div class="nhead"><span class="nlabel">最大生成 Token</span><span class="ndef">默认 1024<i class="nreset" title="恢复默认值">↺</i></span></div>
+    <div class="nbody">
+      <input type="number" id="max_tokens" step="64" min="64">
+      <div class="steps" role="group" aria-label="最大生成 Token 档位">
+        <button type="button" class="st" data-v="256"><b>短答</b><s>256</s></button>
+        <button type="button" class="st" data-v="1024"><b>常规</b><s>1024</s></button>
+        <button type="button" class="st" data-v="4096"><b>长文</b><s>4096</s></button>
+      </div>
+    </div>
+    <div class="nread"></div>
+  </div>
+  <div class="nfield" data-param="max_rounds">
+    <div class="nhead"><span class="nlabel">历史轮数</span><span class="ndef">默认 100<i class="nreset" title="恢复默认值">↺</i></span></div>
+    <div class="nbody">
+      <input type="number" id="max_rounds" step="1" min="1">
+      <div class="steps" role="group" aria-label="历史轮数档位">
+        <button type="button" class="st" data-v="6"><b>精简</b><s>6</s></button>
+        <button type="button" class="st" data-v="20"><b>常规</b><s>20</s></button>
+        <button type="button" class="st" data-v="100"><b>全文</b><s>100</s></button>
+      </div>
+    </div>
+    <div class="nread"></div>
+  </div>
+  <div class="nfield" data-param="repeat_penalty">
+    <div class="nhead"><span class="nlabel">重复惩罚</span><span class="ndef">默认 1.00<i class="nreset" title="恢复默认值">↺</i></span></div>
+    <div class="nbody">
+      <input type="number" id="repeat_penalty" step="0.05" min="0.5">
+      <div class="steps" role="group" aria-label="重复惩罚档位">
+        <button type="button" class="st" data-v="1"><b>不压</b><s>1.0</s></button>
+        <button type="button" class="st" data-v="1.05"><b>轻压</b><s>1.05</s></button>
+        <button type="button" class="st" data-v="1.15"><b>强压</b><s>1.15</s></button>
+      </div>
+    </div>
+    <div class="nread"></div>
+  </div>
+  <div class="field"><label>Seed 模式</label>
+    <select id="seed_mode"><option value="randomize">随机</option><option value="fixed">固定</option></select>
+    <div class="hint">固定后同样输入可复现同样输出；随机模式下下面的种子号不生效。</div>
+  </div>
+  <div class="nfield" data-param="seed" data-needs-mode="fixed">
+    <div class="nhead"><span class="nlabel">固定 Seed</span><span class="ndef">默认 0</span></div>
+    <div class="nbody">
+      <input type="number" id="seed" step="1" min="0">
+      <div class="steps" role="group" aria-label="Seed 操作">
+        <button type="button" class="st" id="seedRoll"><b>随机取一个号</b></button>
+      </div>
+    </div>
+    <div class="nread"></div>
   </div>
   <div class="field">
     <label>知识库切片</label>
-    <div class="row">
-      <div class="field"><label>切片长度（字）</label><input type="number" id="chunkSize" step="16" min="64" max="4096"><div class="hint">每片最大字符数；长文 / 剧本偏大，零散知识点偏小（64–4096）</div></div>
-      <div class="field"><label>重叠字符</label><input type="number" id="chunkOverlap" step="8" min="0"><div class="hint">相邻片重复字数，防止要点被切口截断；不超过切片长度−1</div></div>
+    <div class="nfield" data-param="chunkSize">
+      <div class="nhead"><span class="nlabel">切片长度（字）</span><span class="ndef">默认 480<i class="nreset" title="恢复默认值">↺</i></span></div>
+      <div class="nbody">
+        <input type="number" id="chunkSize" step="16" min="64" max="4096">
+        <div class="steps" role="group" aria-label="切片长度档位">
+          <button type="button" class="st" data-v="256"><b>要点</b><s>256</s></button>
+          <button type="button" class="st" data-v="480"><b>文章</b><s>480</s></button>
+          <button type="button" class="st" data-v="1024"><b>书稿</b><s>1024</s></button>
+        </div>
+      </div>
+      <div class="nread"></div>
     </div>
-    <div class="row">
-      <div class="field"><label>召回条数 Top-K</label><input type="number" id="ragTopK" step="1" min="1" max="20"><div class="hint">每次对话从知识库召回的片段数（1–20）</div></div>
-      <div class="field"><label>相关度阈值</label><input type="number" id="ragThreshold" step="0.05" min="0" max="1"><div class="hint">低于该相似度的片段不召回（0–1，0 不过滤）</div></div>
+    <div class="nfield" data-param="chunkOverlap">
+      <div class="nhead"><span class="nlabel">重叠字符</span><span class="ndef">默认 64<i class="nreset" title="恢复默认值">↺</i></span></div>
+      <div class="nbody">
+        <input type="number" id="chunkOverlap" step="8" min="0">
+        <div class="steps" role="group" aria-label="重叠字符档位">
+          <button type="button" class="st" data-v="32"><b>少</b><s>32</s></button>
+          <button type="button" class="st" data-v="64"><b>常规</b><s>64</s></button>
+          <button type="button" class="st" data-v="128"><b>多</b><s>128</s></button>
+        </div>
+      </div>
+      <div class="nread"></div>
+    </div>
+    <div class="nfield" data-param="ragTopK">
+      <div class="nhead"><span class="nlabel">召回条数 Top-K</span><span class="ndef">默认 5<i class="nreset" title="恢复默认值">↺</i></span></div>
+      <div class="nbody">
+        <input type="number" id="ragTopK" step="1" min="1" max="20">
+        <div class="steps" role="group" aria-label="召回条数档位">
+          <button type="button" class="st" data-v="3"><b>聚焦</b><s>3</s></button>
+          <button type="button" class="st" data-v="5"><b>常规</b><s>5</s></button>
+          <button type="button" class="st" data-v="10"><b>广撒</b><s>10</s></button>
+        </div>
+      </div>
+      <div class="nread"></div>
+    </div>
+    <div class="nfield" data-param="ragThreshold">
+      <div class="nhead"><span class="nlabel">相关度阈值</span><span class="ndef">默认 0（不过滤）<i class="nreset" title="恢复默认值">↺</i></span></div>
+      <div class="nbody">
+        <input type="number" id="ragThreshold" step="0.05" min="0" max="1">
+        <div class="steps" role="group" aria-label="相关度阈值档位">
+          <button type="button" class="st" data-v="0"><b>不过滤</b><s>0</s></button>
+          <button type="button" class="st" data-v="0.35"><b>常规</b><s>0.35</s></button>
+          <button type="button" class="st" data-v="0.5"><b>严格</b><s>0.5</s></button>
+        </div>
+      </div>
+      <div class="nread"></div>
     </div>
     <div class="hint">切片参数保存后对新入库文档生效；召回条数与阈值对后续对话即时生效。</div>
     <button class="tool-btn" id="saveRagCfg" type="button">保存知识库参数</button>
@@ -2890,7 +3025,7 @@ async function checkAsrStatus(){
 
 // ---------- 参数档位 ----------
 const PARAM_PRESETS = {
-  balanced: { temperature:0.7,  top_p:0.9,  top_k:20, repeat_penalty:1.0,  max_tokens:4096, max_rounds:100 },
+  balanced: { temperature:0.7,  top_p:0.9,  top_k:20, repeat_penalty:1.0,  max_tokens:1024, max_rounds:100 },
   strict:   { temperature:0.5,  top_p:0.9,  top_k:15, repeat_penalty:1.05, max_tokens:4096, max_rounds:50 },
   creative: { temperature:0.9,  top_p:0.95, top_k:30, repeat_penalty:1.0,  max_tokens:4096, max_rounds:50 },
   longform: { temperature:0.7,  top_p:0.9,  top_k:20, repeat_penalty:1.05, max_tokens:4096, max_rounds:50 }
@@ -3540,10 +3675,19 @@ async function refreshHealth(){
   var button=$('themeToggle'), root=document.documentElement;
   function updateLogo(){var img=$('brandLogo');if(!img)return;var v=Date.now();img.src=(root.dataset.theme==='dark'?'/web/icon-white.png':'/web/icon.png')+'?t='+v;}
   function label(){button.textContent=root.dataset.theme==='light'?'换成深色皮肤':'换成浅色皮肤';}
+  // 解开“切主题期间禁用过渡”的锁定：正常靠两帧 rAF，另挂一次性事件兜底（页面定时器被节流时也能解开）
+  function releaseSwitch(){ if(root.classList.contains('theme-switching')) root.classList.remove('theme-switching'); }
+  ['pointerdown','keydown','input','wheel'].forEach(function(ev){
+    window.addEventListener(ev,releaseSwitch,{capture:true,passive:true});
+  });
   button.addEventListener('click',function(){
+    // 切主题一律瞬时：侧栏计数 chip 这类带 transition 的元素，过渡若卡住就会停在旧主题的深色值上
+    root.classList.add('theme-switching');
     root.dataset.theme=root.dataset.theme==='light'?'dark':'light';
     try{localStorage.setItem('pighoush-chat.theme',root.dataset.theme)}catch(e){}
     label();updateLogo();
+    if(window.requestAnimationFrame){ requestAnimationFrame(function(){ requestAnimationFrame(releaseSwitch); }); }
+    setTimeout(releaseSwitch,160);
   });
   label();updateLogo();
 })();
@@ -3872,6 +4016,198 @@ setInterval(refreshHealth,3000);
   document.addEventListener('keydown', e => { if(e.key === 'Escape' && isOpen) closeTrace(); }, true);
   window.openTrace = openTrace;
   window.closeTrace = closeTrace;
+})();
+</script>
+<script>
+/* 数字参数语义尺：把裸数字翻成「哪一档 + 这个值意味着什么程度」 */
+(function(){
+  const $id = id => document.getElementById(id);
+  const alt = (v, n) => Math.round(v * n);
+
+  const CFG = {
+    temperature: {
+      def: 0.7, dec: 2, rec: [0.3, 0.9],
+      tiers: [[0.3, '稳健', '改稿、查事实用，几乎每次都一个说法，最不容易跑偏'],
+              [0.7, '均衡', '日常问答、润色改写的通用档，稳中带一点变化'],
+              [1.2, '发散', '头脑风暴、创意发散用，同一个问题每次说法都不一样']]
+    },
+    top_p: {
+      def: 0.9, dec: 2,
+      tiers: [[0.8, '收紧', '只在最有把握的一小批词里挑，措辞更保守'],
+              [0.9, '常规', '主流模型默认值，兼顾稳妥与自然'],
+              [1.0, '不限', '不再按概率截断，词汇面最宽，偶尔冒出怪词']]
+    },
+    top_k: {
+      def: 20, dec: 0,
+      tiers: [[10, '精准', '每次只从 10 个候选词里挑，最集中，适合术语多的内容'],
+              [20, '常规', '从 20 个候选词里挑，通用'],
+              [40, '放开', '候选面更宽，句子更多样，也更容易偏']]
+    },
+    max_tokens: {
+      def: 1024, dec: 0, min: 64,
+      tiers: [[256, '短答', '一句话到一小段'],
+              [1024, '常规', '几百字到一千字，日常够用'],
+              [4096, '长文', '整篇长文，写长稿才需要']],
+      extra: v => '最多约 ' + alt(v, 1.5) + ' 个汉字'
+    },
+    max_rounds: {
+      def: 100, dec: 0, min: 1,
+      tiers: [[6, '精简', '只带最近几轮，省显存'],
+              [20, '常规', '记住前十几分钟的对话'],
+              [100, '全文', '尽量整段带上，长对话吃显存、也受上下文窗口截断']],
+      extra: v => '约 ' + (v * 2) + ' 条消息'
+    },
+    repeat_penalty: {
+      def: 1.0, dec: 2, min: 0.5,
+      tiers: [[1.0, '不压', '不额外惩罚重复，最自然，偶尔会车轱辘话'],
+              [1.05, '轻压', '压掉明显重复，不影响常用词'],
+              [1.15, '强压', '狠压重复，容易把必要的词也一起避开、句子变生硬']]
+    },
+    chunkSize: {
+      def: 480, dec: 0,
+      tiers: [[256, '要点', '一条一条的知识点、问答条目'],
+              [480, '文章', '普通文章、资料段落'],
+              [1024, '书稿', '长章节、剧本整场']],
+      extra: v => '每片约 ' + v + ' 字'
+    },
+    chunkOverlap: {
+      def: 64, dec: 0,
+      tiers: [[32, '少', '几乎不重复，省空间，切口处可能断句'],
+              [64, '常规', '接住被切口截断的半句话'],
+              [128, '多', '上下文更连贯，但重复内容更多']]
+    },
+    ragTopK: {
+      def: 5, dec: 0,
+      tiers: [[3, '聚焦', '只喂最相关的几条，答案更集中'],
+              [5, '常规', '主流取值'],
+              [10, '广撒', '覆盖更全，但挤占上下文、易夹带无关内容']],
+      extra: v => {
+        const cs = parseFloat(($id('chunkSize') || {}).value);
+        return '约 ' + Math.round(v * (isNaN(cs) ? 480 : cs)) + ' 字资料进上下文';
+      }
+    },
+    ragThreshold: {
+      def: 0, dec: 2,
+      tiers: [[0, '不过滤', '召回到多少都喂进去'],
+              [0.35, '常规', '丢掉明显不相关的片段'],
+              [0.5, '严格', '只要高相关的，宁可少喂']]
+    },
+    seed: { def: 0, dec: 0, needsMode: 'fixed' }
+  };
+
+  const names = Object.keys(CFG);
+  const fmt = (v, dec) => Number(v).toFixed(dec);
+
+  function tierOf(cfg, v){
+    let best = 0, bd = Infinity;
+    cfg.tiers.forEach((t, i) => { const d = Math.abs(v - t[0]); if (d < bd) { bd = d; best = i; } });
+    return best;
+  }
+
+  function paint(name){
+    const cfg = CFG[name];
+    const box = document.querySelector('.nfield[data-param="' + name + '"]');
+    if(!box) return;
+    const el = $id(name), steps = box.querySelector('.steps'), read = box.querySelector('.nread');
+    const reset = box.querySelector('.nreset');
+
+    if(name === 'seed'){
+      const fixed = ($id('seed_mode') || {}).value === 'fixed';
+      const v = parseFloat(el.value);
+      el.disabled = !fixed;
+      steps.querySelectorAll('.st').forEach(b => b.disabled = !fixed);
+      steps.toggleAttribute('disabled', !fixed);
+      read.innerHTML = fixed
+        ? (isNaN(v) || v === 0
+            ? '当前 <em>0</em> → 最初始的随机序列：同号同问必同答。'
+            : '当前 <em>' + v + '</em>：同号同问必同答；换个号就是另一条随机序列。')
+        : '先在上一行把 Seed 模式切成「固定」，这里的数字才开始起作用。';
+      if(reset) reset.hidden = true;
+      return;
+    }
+
+    const v = parseFloat(el.value);
+    const tiers = cfg.tiers;
+    const btns = steps.querySelectorAll('.st');
+    if(isNaN(v)){
+      btns.forEach(b => b.classList.remove('on'));
+      el.classList.remove('oob');
+      read.innerHTML = '这个值还没填。';
+      if(reset) reset.hidden = true;
+      return;
+    }
+
+    const ti = tierOf(cfg, v);
+    btns.forEach((b, i) => b.classList.toggle('on', i === ti));
+
+    const t = tiers[ti];
+    let html = '当前 <em>' + fmt(v, cfg.dec) + '</em> → <em>' + t[1] + '</em>：' + t[2];
+    if(cfg.extra){
+      const ex = cfg.extra(v);
+      if(ex) html += '（' + ex + '）';
+    }
+
+    let warn = '';
+    const mn = cfg.min != null ? cfg.min : (el.min !== '' ? parseFloat(el.min) : null);
+    const mx = el.max !== '' ? parseFloat(el.max) : null;
+    if(mn != null && v < mn) warn = '低于允许的最小值 ' + mn;
+    else if(mx != null && v > mx) warn = '超过允许的最大值 ' + mx;
+    else if(cfg.rec && (v < cfg.rec[0] || v > cfg.rec[1])) warn = '';
+    if(name === 'chunkOverlap'){
+      const cs = parseFloat(($id('chunkSize') || {}).value);
+      if(!isNaN(cs) && v >= cs) warn = '不能大于等于切片长度（' + cs + '）';
+    }
+    if(warn) html += '<span class="nwarn"> ｜ ' + warn + '</span>';
+    else if(cfg.rec) html += '<span class="nrec"> · 推荐 ' + cfg.rec[0] + '–' + cfg.rec[1] + '</span>';
+
+    el.classList.toggle('oob', !!warn);
+    read.innerHTML = html;
+    if(reset) reset.hidden = Math.abs(v - cfg.def) < 1e-9;
+  }
+
+  function paintAll(){ names.forEach(paint); }
+
+  function setVal(name, v){
+    const el = $id(name);
+    if(!el) return;
+    el.value = v;
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+    paintAll();
+  }
+
+  names.forEach(name => {
+    const box = document.querySelector('.nfield[data-param="' + name + '"]');
+    if(!box) return;
+    const el = $id(name);
+    if(el){
+      el.addEventListener('input', paintAll);
+      el.addEventListener('change', paintAll);
+    }
+    box.querySelectorAll('.steps .st[data-v]').forEach(btn => {
+      btn.addEventListener('click', () => setVal(name, btn.dataset.v));
+    });
+    const reset = box.querySelector('.nreset');
+    if(reset) reset.addEventListener('click', () => setVal(name, CFG[name].def));
+  });
+
+  const seedRoll = $id('seedRoll');
+  if(seedRoll) seedRoll.addEventListener('click', () => {
+    setVal('seed', String(Math.floor(Math.random() * 2147483646) + 1));
+  });
+
+  const seedMode = $id('seed_mode');
+  if(seedMode) seedMode.addEventListener('change', paintAll);
+  const preset = $id('paramPreset');
+  if(preset) preset.addEventListener('change', paintAll);
+
+  paintAll();
+  window.addEventListener('load', paintAll);
+  setTimeout(paintAll, 400);
+  setTimeout(paintAll, 1500);
+  document.addEventListener('click', e => {
+    if(e.target.closest && (e.target.closest('#settingsBtn') || e.target.closest('#settingsPanel'))) paintAll();
+  }, true);
 })();
 </script>
 </body>
