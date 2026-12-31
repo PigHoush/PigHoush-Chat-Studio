@@ -37,8 +37,21 @@ BASE = (os.environ.get("ZIMAGE_BASE") or "http://127.0.0.1:8813").rstrip("/")
 GEN_TIMEOUT = float(os.environ.get("ZIMAGE_TIMEOUT") or 600)
 FAST_TIMEOUT = 15.0
 
-HOME = (os.environ.get("ZIMAGE_HOME")
-        or r"D:\PigHoush Studio WebUI\PigHoush Z-Image Studio").rstrip("\\/")
+_CHAT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def _default_zimage_home() -> str:
+    """按可搬迁约定探测 Z-Image 工程：优先包内 runtime/zimage-studio，其次同级 Z-Image Studio。
+    都没有时返回包内候选，让调用方报「没装 Z-Image」，而不是指向别的工程的绝对路径。"""
+    cands = [
+        os.path.join(_CHAT_ROOT, "runtime", "zimage-studio"),
+        os.path.join(os.path.dirname(_CHAT_ROOT), "PigHoush Z-Image Studio"),
+    ]
+    for c in cands:
+        if os.path.isdir(c):
+            return c
+    return cands[0]
+
+HOME = (os.environ.get("ZIMAGE_HOME") or _default_zimage_home()).rstrip("\\/")
 AUTOSTART = (os.environ.get("ZIMAGE_AUTOSTART") or "1").strip().lower() \
     not in ("0", "false", "no", "off")
 BOOT_TIMEOUT = float(os.environ.get("ZIMAGE_BOOT_TIMEOUT") or 180)

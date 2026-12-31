@@ -47,8 +47,21 @@ GEN_TIMEOUT = float(os.environ.get("VOICE_TIMEOUT") or 300)
 FAST_TIMEOUT = 15.0
 POLL_INTERVAL = 1.0
 
-HOME = (os.environ.get("VOICE_HOME")
-        or r"D:\PigHoush Studio WebUI\PigHoush Voice Studio\omni").rstrip("\\/")
+_CHAT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def _default_voice_home() -> str:
+    """按可搬迁约定探测 omni 引擎目录：优先包内 runtime/omni，其次同级 Voice Studio。
+    两边都没有时返回包内候选，让调用方给出「没装语音引擎」的明确提示，而不是指向别的工程的绝对路径。"""
+    cands = [
+        os.path.join(_CHAT_ROOT, "runtime", "omni"),
+        os.path.join(os.path.dirname(_CHAT_ROOT), "PigHoush Voice Studio", "omni"),
+    ]
+    for c in cands:
+        if os.path.isdir(c):
+            return c
+    return cands[0]
+
+HOME = (os.environ.get("VOICE_HOME") or _default_voice_home()).rstrip("\\/")
 AUTOSTART = (os.environ.get("VOICE_AUTOSTART") or "1").strip().lower() \
     not in ("0", "false", "no", "off")
 BOOT_TIMEOUT = float(os.environ.get("VOICE_BOOT_TIMEOUT") or 180)
