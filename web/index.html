@@ -3674,7 +3674,7 @@ async function refreshHealth(){
 (function(){
   var button=$('themeToggle'), root=document.documentElement;
   function updateLogo(){var img=$('brandLogo');if(!img)return;var v=Date.now();img.src=(root.dataset.theme==='dark'?'/web/icon-white.png':'/web/icon.png')+'?t='+v;}
-  function label(){button.textContent=root.dataset.theme==='light'?'换成深色皮肤':'换成浅色皮肤';}
+  function label(){button.textContent=root.dataset.theme==='light'?'深色':'浅色';}
   // 解开“切主题期间禁用过渡”的锁定：正常靠两帧 rAF，另挂一次性事件兜底（页面定时器被节流时也能解开）
   function releaseSwitch(){ if(root.classList.contains('theme-switching')) root.classList.remove('theme-switching'); }
   ['pointerdown','keydown','input','wheel'].forEach(function(ev){
