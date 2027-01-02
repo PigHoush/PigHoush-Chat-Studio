@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import traceback
@@ -57,8 +58,27 @@ WEB_DIR = BASE_DIR / "web"
 CONFIG_PATH = BASE_DIR / "config.json"
 CONV_DIR.mkdir(parents=True, exist_ok=True)
 
+
+def _open_app_window(url: str) -> None:
+    helper = Path(__file__).resolve().parent / "tools" / "app_window.py"
+    if helper.is_file():
+        try:
+            subprocess.Popen(
+                [sys.executable, str(helper), "--url", url, "--wait", "60"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+            )
+            return
+        except Exception:
+            pass
+    webbrowser.open(url)
+
+
 # 版本号唯一来源：/api/health 回显它，更新日志的版本段要与之对齐
-APP_VERSION = "0.7.8"
+APP_VERSION = "0.7.9"
 
 # 接入方式三选一：
 #   local            —— 进程内 llama.cpp 直接吃 GGUF
@@ -395,7 +415,7 @@ def _startup() -> None:
     if config.get("open_browser", True):
         def _open() -> None:
             time.sleep(1.5)
-            webbrowser.open(f"http://{config['host']}:{config['port']}/")
+            _open_app_window(f"http://{config['host']}:{config['port']}/")
         threading.Thread(target=_open, daemon=True).start()
 
 

@@ -12,6 +12,21 @@ $tool = 'PigHoush Chat Studio'
 Write-Host "== 停止 $tool ==" -ForegroundColor Cyan
 Write-Host "  目录：$root"
 
+function Close-AppWindow {
+  $profileDir = Join-Path $root 'data\app-window'
+  try {
+    $wins = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+      ($_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe') -and $_.CommandLine -and $_.CommandLine -like "*$profileDir*"
+    })
+    foreach ($w in $wins) {
+      try { Stop-Process -Id $w.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    if ($wins.Count -gt 0) {
+      Write-Host ("关闭独立窗口（进程 " + (($wins | ForEach-Object { $_.ProcessId }) -join ',') + "）")
+    }
+  } catch { }
+}
+
 # 端口：config.json 的 port / app.port / server.port 取其一；取不到就只按进程路径判定
 $port = 0
 $cfgPath = Join-Path $root 'config.json'
@@ -34,6 +49,7 @@ function Get-Tree {
 
 $procs = Get-Tree
 if ($procs.Count -eq 0) {
+  Close-AppWindow
   Write-Host "  $tool 没有在跑：本工具目录下没有存活进程。" -ForegroundColor Green
   exit 0
 }
@@ -60,6 +76,7 @@ foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -ErrorAction SilentlyCont
 Start-Sleep -Seconds 2
 foreach ($p in (Get-Tree)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 500
+Close-AppWindow
 
 $still = Get-Tree
 if ($still.Count -gt 0) {

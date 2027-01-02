@@ -339,7 +339,7 @@ pip install llama-cpp-python --no-cache-dir --force-reinstall
 python app.py
 ```
 
-浏览器打开 `http://127.0.0.1:8811`。
+页面自动以独立应用窗口打开（找不到 Edge/Chrome 时回退默认浏览器）；也可以手动用浏览器访问 `http://127.0.0.1:8811`。
 
 ## 配置
 

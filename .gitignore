@@ -50,3 +50,6 @@ _mcp_logs/
 # 技能命中记录（本地运行时数据）
 skills/.hits.jsonl
 !/.gitattributes
+
+# 独立窗口的私有浏览器 profile（随目录搬迁，不进仓库）
+data/app-window/
