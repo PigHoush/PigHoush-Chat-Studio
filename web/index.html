@@ -4,7 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>PigHoush Chat Studio</title>
-<link rel="icon" type="image/png" href="/web/icon.png">
+<link rel="icon" href="/web/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="/web/favicon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/web/favicon-192.png">
+<link rel="apple-touch-icon" href="/web/apple-touch-icon.png">
 <script>
   (function(){var s=null;try{s=localStorage.getItem('pighoush-chat.theme')}catch(e){}document.documentElement.dataset.theme=s==='light'?'light':'dark';})();
 </script>
@@ -34,7 +37,7 @@
   /* 侧栏 */
   .sidebar{width:260px;background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:14px}
   .brand{display:flex;gap:8px;align-items:center;margin-bottom:10px}
-  .logo{width:30px;height:30px;display:grid;place-items:center;border-radius: 3px;overflow:hidden;flex:none}
+  .logo{width:26px;height:26px;display:grid;place-items:center;border-radius:0;background:transparent;border:none;box-shadow:none;overflow:visible;flex:none}
   .logo img{width:100%;height:100%;object-fit:contain}
   .name{font-weight:700;font-size:13px}
   .brand .sub{display:none}
@@ -4219,4 +4222,3 @@ setInterval(refreshHealth,3000);
 </script>
 </body>
 </html>
-
